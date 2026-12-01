@@ -301,8 +301,26 @@ def tracing_middleware(*, router: Any = None) -> Middleware:
     return middleware
 
 
+async def _with_extras(policy: str, extras: list) -> str:
+    """`policy` with the origins every registered function asks for. A function that raises adds nothing."""
+    from .csp import merge_sources
+
+    merged: dict[str, list[str]] = {}
+    for fn in list(extras):
+        try:
+            for name, origins in (await fn()).items():
+                merged.setdefault(name, []).extend(origins)
+        except Exception:  # noqa: BLE001 - a plugin's helper must never break a response
+            _logger.warning("a CSP extra failed: its origins are left out", exc_info=True)
+    return merge_sources(policy, merged)
+
+
 def security_headers_middleware(
-    *, hsts: bool = False, csp: str | None = None, csp_report_only: bool = False
+    *,
+    hsts: bool = False,
+    csp: str | None = None,
+    csp_report_only: bool = False,
+    csp_extras: list | None = None,
 ) -> Middleware:
     """Baseline headers on every response. HSTS only if the app is confident
     it's served over TLS (`gateway_force_https` setting) — sending it over
@@ -334,7 +352,13 @@ def security_headers_middleware(
     strict for everything else. authn's `/impersonate` page needed no
     exception: its script is the static, same-origin impersonate.js.
     Report-Only remains available as a switch for trying out a new policy
-    without breaking pages."""
+    without breaking pages.
+
+    `csp_extras` is a list that plugins add to (GatewayProvider.add_csp_extra): each entry is an async function
+    returning `{"img-src": [origin, ...], "frame-src": [...], "media-src": [...]}`, the extra places a page may
+    load images, frames and media from. Filer uses it for a storage that sends downloads straight to the
+    browser (an image shown in a page must then be allowed to come from that storage). It is asked on every
+    response, so a change shows at once; an entry that fails is skipped, never turned into an error."""
 
     def middleware(app: ASGIApp) -> ASGIApp:
         async def wrapped(scope, receive, send):
@@ -360,7 +384,10 @@ def security_headers_middleware(
                             else b"content-security-policy"
                         )
                         if csp_header not in existing:
-                            headers.append((csp_header, csp.encode("latin-1")))
+                            policy = csp
+                            if csp_extras:
+                                policy = await _with_extras(csp, csp_extras)
+                            headers.append((csp_header, policy.encode("latin-1")))
                     message = {**message, "headers": headers}
                 await send(message)
 

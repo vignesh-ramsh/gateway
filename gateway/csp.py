@@ -45,3 +45,34 @@ def inline_page_csp(html: str, *, connect: str = "") -> str:
         parts.append(f"connect-src {connect}")
     parts += ["base-uri 'none'", "form-action 'none'", "frame-ancestors 'self'"]
     return "; ".join(parts)
+
+
+# an origin another plugin may ask the policy to allow: a scheme, a host and an optional port, nothing else (no
+# space or semicolon that could add a directive of its own, no path, no quote)
+_ORIGIN = re.compile(r"^https?://(?:\*\.)?[A-Za-z0-9.-]+(?::\d{1,5})?$")
+_EXTRA_DIRECTIVES = ("img-src", "frame-src", "media-src")
+
+
+def merge_sources(policy: str, extra: dict[str, list[str]]) -> str:
+    """`policy` with extra origins allowed for `img-src`, `frame-src` and `media-src`. A directive the policy
+    already has takes the origins after its own sources; one it lacks is created from `default-src` (which is what a
+    missing directive falls back to) plus the origins, so allowing an origin never loosens anything else. Anything
+    that is not a plain origin, or a directive that is not one of those three, is ignored."""
+    wanted: dict[str, list[str]] = {}
+    for name, origins in (extra or {}).items():
+        if name in _EXTRA_DIRECTIVES:
+            good = [o for o in origins if isinstance(o, str) and _ORIGIN.match(o)]
+            if good:
+                wanted[name] = good
+    if not wanted:
+        return policy
+    parts = [p.strip() for p in policy.split(";") if p.strip()]
+    by_name = {p.split()[0].lower(): i for i, p in enumerate(parts)}
+    default_sources = parts[by_name["default-src"]].split()[1:] if "default-src" in by_name else []
+    for name, origins in wanted.items():
+        if name in by_name:
+            current = parts[by_name[name]].split()
+            parts[by_name[name]] = " ".join(current + [o for o in origins if o not in current])
+        else:
+            parts.append(" ".join([name, *default_sources, *origins]))
+    return "; ".join(parts)

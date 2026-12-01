@@ -321,6 +321,9 @@ class GatewayProvider:
         access_log: str = DEFAULT_ACCESS_LOG_MODE,
     ) -> None:
         self._kernel = kernel
+        #: Async functions other plugins add (add_csp_extra): the extra origins a page may load images, frames and
+        #: media from. Asked on every response by security_headers_middleware.
+        self._csp_extras: list = []
         #: Networks whose anonymous traffic is not counted by the per-IP request limit (and which
         #: authn does not hold to its failed-login budget): see rate_limit_exempt() in middleware.py.
         self._rate_limit_exempt = tuple(rate_limit_exempt or ())
@@ -398,7 +401,9 @@ class GatewayProvider:
         self._builtin_middlewares: list[Callable[[ASGIApp], ASGIApp]] = [
             request_id_middleware(),
             tracing_middleware(router=self._router),
-            security_headers_middleware(hsts=hsts, csp=csp, csp_report_only=csp_report_only),
+            security_headers_middleware(
+                hsts=hsts, csp=csp, csp_report_only=csp_report_only, csp_extras=self._csp_extras
+            ),
             cors_middleware(cors_origins),
             csrf_middleware(kernel, enabled=csrf_enabled),
             self._build_client_ip_middleware(),
@@ -429,6 +434,12 @@ class GatewayProvider:
         ]
 
         self._register_builtin_routes()
+
+    def add_csp_extra(self, fn) -> None:
+        """Let a page load images, frames and media from more places than `gateway_csp` names. `fn` is an async
+        function with no arguments returning `{"img-src": [origin, ...], "frame-src": [...], "media-src": [...]}`
+        (an origin is `https://host[:port]`); it is asked on every response. Nothing else in the policy changes."""
+        self._csp_extras.append(fn)
 
     def _build_client_ip_middleware(self) -> Callable[[ASGIApp], ASGIApp]:
         return client_ip_middleware(
