@@ -877,10 +877,27 @@ class GatewayProvider:
         RequestMetrics) — a multi-worker deployment has one independent
         set per worker, same posture as pgdb's pool_stats() and
         arc.events.stats(); no cross-process aggregation happens here."""
+        snapshot = self._metrics.snapshot()
+        routes = len(self._router.all_routes())
+        server_errors = snapshot["by_status_class"].get("5xx", 0) if isinstance(snapshot["by_status_class"], dict) else 0
+        total = snapshot["total"]
         return {
             "ok": True,
-            "routes": len(self._router.all_routes()),
-            "requests": self._metrics.snapshot(),
+            "routes": routes,
+            "requests": snapshot,
+            "summary": "HTTP server: routes, sessions and rate limits.",
+            "checks": [
+                {
+                    "label": "Server errors",
+                    "status": "warning" if total >= 20 and server_errors / total > 0.05 else "ok",
+                    "detail": f"{server_errors} of {total} requests since this worker started",
+                }
+            ],
+            "metrics": [
+                {"label": "Routes", "value": routes},
+                {"label": "Requests", "value": total, "hint": "Since this worker started"},
+                {"label": "Average time", "value": snapshot["avg_duration_ms"], "unit": "ms"},
+            ],
         }
 
     def metrics(self) -> dict:
