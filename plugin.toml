@@ -1,5 +1,7 @@
 [plugin]
 name = "gateway"
+title = "Gateway"
+description = "The web server: routing, security headers, rate limits and static apps."
 version = "0.1.0"
 capability = "gateway"
 requires = []
