@@ -193,6 +193,8 @@ DEBUG_ROLES_KEY = "gateway_debug_roles"
 DEFAULT_DEBUG_ROLES = "Superuser"
 
 MAINTENANCE_MODE_KEY = "gateway_maintenance_mode"
+ENTRY_POINT_KEY = "gateway_entry_point"
+DEFAULT_ENTRY_POINT = "/admin/login"
 # 300 req/60s (5/sec sustained) — generous enough that normal admin-console
 # usage (a page load firing several requests near-simultaneously, infinite
 # scroll, debounced search/sort) never approaches it; only sustained
@@ -296,6 +298,23 @@ def _caller_gets_debug_detail(kernel: Any, identity: Any) -> bool:
         return True
     configured = {r.strip() for r in raw.split(",") if r.strip()}
     return bool(caller_roles & configured)
+
+
+def entry_point_target(value: object) -> str | None:
+    """Where the site's own address (`/`) sends people, from `gateway_entry_point`: a path on this site
+    (`/admin/login`) or a full `http(s)://` address. Empty means no entry point (`/` is a plain 404, as before).
+    Anything else (no leading slash, `//other.site` which a browser reads as another host, a backslash, a control
+    character, or a scheme such as `javascript:`) is refused rather than guessed at, so it is never put into a
+    redirect."""
+    text = str(value or "").strip()
+    if not text or "\\" in text or any(ord(ch) < 32 for ch in text):
+        return None
+    if text.startswith("/") and not text.startswith("//"):
+        return text
+    lowered = text.lower()
+    if (lowered.startswith("https://") or lowered.startswith("http://")) and " " not in text:
+        return text
+    return None
 
 
 class GatewayProvider:
@@ -1054,6 +1073,18 @@ class GatewayProvider:
             )
             return
 
+        if path == "/" and method in ("GET", "HEAD"):
+            entry = entry_point_target(self._kernel.settings.get(ENTRY_POINT_KEY))
+            # a plugin that serves "/" itself keeps it: the entry point only fills the gap when nothing answers
+            if entry is not None and self._router.match(method, "/").route is None:
+                await send_bytes(
+                    send,
+                    302,
+                    b"",
+                    extra_headers={"Location": entry, "Cache-Control": "no-store"},
+                )
+                return
+
         if method == "GET" and self._spa_mounts:
             spa_hit = await self._try_serve_spa(path)
             if spa_hit is not None:
@@ -1703,6 +1734,16 @@ def register(kernel: Any) -> None:
         default=False,
         doc="When on, the Content-Security-Policy is only reported by the browser, not enforced, so nothing is "
         "blocked while you check a policy you changed. Off (the default) means the policy is enforced.",
+    )
+    kernel.settings.declare(
+        ENTRY_POINT_KEY,
+        type=str,
+        default=DEFAULT_ENTRY_POINT,
+        doc="Where people land when they open this server's own address (the domain with nothing after it). The "
+        "default is the admin console's sign-in page, `/admin/login`. Give a path on this site (for example "
+        "`/portal`) or a full address (`https://app.example.com`). Empty turns it off, and the bare address then "
+        "shows a not-found page. A page that a plugin serves at `/` itself is never replaced. Takes effect right "
+        "away.",
     )
     kernel.settings.declare(
         OPENAPI_PUBLIC_KEY,
