@@ -904,7 +904,6 @@ class GatewayProvider:
             "ok": True,
             "routes": routes,
             "requests": snapshot,
-            "summary": "HTTP server: routes, sessions and rate limits.",
             "checks": [
                 {
                     "label": "Server errors",
