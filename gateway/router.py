@@ -131,6 +131,9 @@ class RouteEntry:
     # consumes the pieces as they arrive, so a big upload is never held in memory whole. The route is always
     # authorized (`authorize`) before the first byte is read, and `max_body_bytes` is enforced as it streams.
     stream_body: bool = False
+    # Seconds the handler may run before the gateway cancels it and answers 504. None: the global
+    # `gateway_handler_timeout_seconds`; 0: no limit for this route. See deadline.py.
+    handler_timeout: float | None = None
 
 
 @dataclass
@@ -209,6 +212,7 @@ class Router:
         roles: frozenset[str] | None = None,
         authorize: Callable[[Any], None] | None = None,
         stream_body: bool = False,
+        handler_timeout: float | None = None,
     ) -> None:
         method = method.upper()
         node = self._ensure_node(path)
@@ -229,6 +233,7 @@ class Router:
             roles=roles,
             authorize=authorize,
             stream_body=stream_body,
+            handler_timeout=handler_timeout,
         )
         self.generation += 1
 

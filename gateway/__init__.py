@@ -51,6 +51,7 @@ from .bodies import (
 )
 from .middleware import (
     DEFAULT_ACCESS_LOG_MODE,
+    IDENTITY_UNAVAILABLE_STATE,
     LocalRateLimiter,
     RequestMetrics,
     access_log_middleware,
@@ -72,6 +73,7 @@ from .middleware import (
     security_headers_middleware,
     tracing_middleware,
 )
+from .deadline import ClientGone, HandlerTimeout, run_handler
 from .error_pages import send_error
 from .health import HEALTH_PATHS, ReadinessProbe
 from .health import serve as serve_health
@@ -155,6 +157,8 @@ DEFAULT_MAX_INFLIGHT_BODY_BYTES = 256 * 1024 * 1024
 #: held in memory, but a stalled client still holds a connection. Read on every streamed request, so a change
 #: applies at once. 0 = never.
 BODY_IDLE_TIMEOUT_KEY = "gateway_body_idle_timeout_seconds"
+HANDLER_TIMEOUT_KEY = "gateway_handler_timeout_seconds"
+DEFAULT_HANDLER_TIMEOUT_SECONDS = 60
 DEFAULT_BODY_IDLE_TIMEOUT_SECONDS = 30
 
 ACCESS_LOG_KEY = "gateway_access_log"
@@ -499,9 +503,14 @@ class GatewayProvider:
         roles: frozenset[str] | None = None,
         authorize: Callable[[Any], None] | None = None,
         stream_body: bool = False,
+        handler_timeout: float | None = None,
     ) -> None:
         """Register a route. Relay (Phase 3) will call this the same way any
         other caller does — Gateway never hardcodes knowledge of Resources.
+
+        `handler_timeout`: seconds this route's handler may run before it is cancelled and the caller gets a
+        504; None uses the `gateway_handler_timeout_seconds` setting, 0 means this route has no limit (for a
+        handler that is meant to run long). A `stream_body` route has no limit unless it sets one here.
 
         `trace`: whether `tracing_middleware` should start a root span for
         a request that matches this route. True (the default) traces
@@ -596,6 +605,7 @@ class GatewayProvider:
             roles=roles,
             authorize=authorize,
             stream_body=stream_body,
+            handler_timeout=handler_timeout,
         )
         self._built_app = None
 
@@ -1022,15 +1032,29 @@ class GatewayProvider:
         Retry-After, instead of a 500 that looks like a defect. Logged as one warning line — a
         traceback per rejected request would bury the log exactly when the server is busiest. The
         gateway does not know what raised it; the exception carries `http_status` and, optionally,
-        `retry_after` (seconds)."""
-        _logger.warning("503 for %s %s: %s", method, path, exc)
+        `retry_after` (seconds) and `http_detail` (what the caller is told; pgdb's database-unreachable
+        errors carry one)."""
+        _logger.warning("503 for %s %s: %s: %s", method, path, type(exc).__name__, exc)
         retry_after = getattr(exc, "retry_after", None)
+        detail = getattr(exc, "http_detail", None) or "the server is busy — retry shortly"
         await send_json(
             send,
             503,
-            {"error": "service temporarily unavailable", "detail": "the server is busy — retry shortly"},
+            {"error": "service temporarily unavailable", "detail": detail},
             extra_headers={"Retry-After": str(int(retry_after))} if retry_after else None,
         )
+
+    async def _send_refusal(self, send: Callable, scope: dict, exc: HTTPError, method: str, path: str) -> None:
+        """An HTTPError from authorization or the handler. A 401/403 for a request whose caller could NOT be
+        identified because something identity depends on was unavailable (the identity middleware records
+        the cause under IDENTITY_UNAVAILABLE_STATE, see middleware.identity_middleware) is not a refusal: the
+        caller may well be signed in. It is answered 503 with Retry-After instead, so a client retries rather
+        than treating the session as ended and signing the user out. Still fail-closed: nothing is served."""
+        unavailable = scope.get("state", {}).get(IDENTITY_UNAVAILABLE_STATE)
+        if unavailable is not None and exc.status_code in (401, 403):
+            await self._send_unavailable(send, unavailable, method, path)
+            return
+        await send_error(send, scope, exc.status_code, exc.detail)
 
     async def _dispatch(self, scope: dict, receive: Callable, send: Callable) -> None:
         """Route the request, then give back whatever it reserved of the request-body budget, however it
@@ -1158,7 +1182,7 @@ class GatewayProvider:
                 reservation[0] = await self._body_budget.reserve(hint)
                 body = await read_body(receive, max_bytes=ceiling)
         except HTTPError as exc:
-            await send_error(send, scope, exc.status_code, exc.detail)
+            await self._send_refusal(send, scope, exc, method, path)
             return
         except BodyBudgetBusy as exc:
             await self._send_unavailable(send, exc, method, path)
@@ -1180,10 +1204,27 @@ class GatewayProvider:
                 await send_json(send, 422, {"error": "validation failed", "detail": str(exc)})
                 return
 
+        timeout = route.handler_timeout
+        if timeout is None:
+            timeout = None if stream is not None else self._kernel.settings.get(HANDLER_TIMEOUT_KEY)
         try:
-            result = await route.handler(request)
+            result = await run_handler(
+                lambda: route.handler(request),
+                receive,
+                timeout=timeout or None,
+                watch_disconnect=stream is None,
+            )
         except HTTPError as exc:
-            await send_error(send, scope, exc.status_code, exc.detail)
+            await self._send_refusal(send, scope, exc, method, path)
+            return
+        except HandlerTimeout as exc:
+            _logger.error("handler timed out after %gs and was cancelled: %s %s", exc.seconds, method, path)
+            await send_error(
+                send, scope, 504, {"error": "gateway timeout", "timeout_seconds": exc.seconds},
+            )
+            return
+        except ClientGone:
+            _logger.info("client disconnected during %s %s; handler cancelled", method, path)
             return
         except ClientDisconnected:
             # The client went away in the middle of its upload: there is nobody to answer, and it is not a
@@ -1655,7 +1696,11 @@ class GatewayProvider:
         async def _metrics_handler(request: Request) -> Response:
             import arc as _arc  # gateway has no module-level arc import, see lifespan's own comment
 
-            token = self._kernel.settings.get(METRICS_TOKEN_KEY)
+            # reveal=True: the token is declared as a plain setting, but an operator may well store a password
+            # with `--secret`. A masked read of a secret gives the placeholder "********", which would then be
+            # the token /metrics accepts, and the real one would be refused. reveal=True reads the real value
+            # either way, and writes no audit row (settings.get).
+            token = self._kernel.settings.get(METRICS_TOKEN_KEY, reveal=True)
             if token:
                 auth = request.headers.get("authorization", "")
                 # compare_digest, not `!=`: a plain string compare
@@ -1699,6 +1744,7 @@ def register(kernel: Any) -> None:
         CORS_ORIGINS_KEY,
         doc="Which other websites may call this server from a browser (CORS). A comma-separated list of site "
         "addresses, or `*` for any site. If empty, other sites are not allowed.",
+        applies="restart",
     )
     kernel.settings.declare(
         CSRF_ENABLED_KEY,
@@ -1713,6 +1759,7 @@ def register(kernel: Any) -> None:
         doc="Protects against cross-site request forgery: a request that changes data (POST, PUT, DELETE and so "
         "on) from a signed-in browser must carry a matching token. Turning it off makes the site easier to "
         "attack.",
+        applies="restart",
     )
     kernel.settings.declare(
         FORCE_HTTPS_KEY,
@@ -1720,12 +1767,14 @@ def register(kernel: Any) -> None:
         default=False,
         doc="Tells browsers to use only https for this site (the Strict-Transport-Security header). Turn it on "
         "only after the site works over https, because browsers remember it.",
+        applies="restart",
     )
     kernel.settings.declare(
         CSP_KEY,
         default=DEFAULT_CSP,
         doc="The Content-Security-Policy rule sent with pages: it tells the browser what a page may load. If "
         "empty, the header is not sent at all. The default only allows content from this site itself.",
+        applies="restart",
     )
     kernel.settings.declare(
         CSP_REPORT_ONLY_KEY,
@@ -1733,6 +1782,7 @@ def register(kernel: Any) -> None:
         default=False,
         doc="When on, the Content-Security-Policy is only reported by the browser, not enforced, so nothing is "
         "blocked while you check a policy you changed. Off (the default) means the policy is enforced.",
+        applies="restart",
     )
     kernel.settings.declare(
         ENTRY_POINT_KEY,
@@ -1757,12 +1807,14 @@ def register(kernel: Any) -> None:
         doc="The addresses of reverse proxies (such as nginx) in front of ARC that you trust, as a comma-separated "
         "list. Only a request that comes from one of them may say who the real visitor is. When ARC runs "
         "behind nginx on the same server, set it to `127.0.0.1`.",
+        applies="restart",
     )
     kernel.settings.declare(
         FORWARDED_HEADER_KEY,
         default="X-Forwarded-For",
         doc="The name of the header in which a trusted reverse proxy such as nginx passes the visitor's real "
         "address. Used only when `gateway_trusted_proxies` is set.",
+        applies="restart",
     )
     kernel.settings.declare(
         MAX_BODY_BYTES_KEY,
@@ -1770,6 +1822,7 @@ def register(kernel: Any) -> None:
         default=DEFAULT_MAX_BODY_BYTES,
         doc="The biggest request body an ordinary route accepts, in bytes (default 10 MB). Bigger ones are refused "
         "with a 413 answer. Upload routes have their own, larger limit.",
+        applies="restart",
     )
     kernel.settings.declare(
         MAX_JSON_BODY_BYTES_KEY,
@@ -1779,6 +1832,7 @@ def register(kernel: Any) -> None:
         "applies). A bigger one is refused with a 413 answer. Reading JSON pauses everything else on that "
         "worker for a moment (about 7 ms per MB), so keep it small. File uploads are not affected. Restart to "
         "apply.",
+        applies="restart",
     )
     kernel.settings.declare(
         MAX_INFLIGHT_BODY_BYTES_KEY,
@@ -1788,6 +1842,7 @@ def register(kernel: Any) -> None:
         "256 MiB; 0 means no limit). A body is read in full before it is handled, so many big uploads at once "
         "use a lot of memory. A request that does not fit waits up to 5 seconds, then gets a 503 with a 'try "
         "again' hint. Restart to apply.",
+        applies="restart",
     )
     kernel.settings.declare(
         BODY_IDLE_TIMEOUT_KEY,
@@ -1798,11 +1853,22 @@ def register(kernel: Any) -> None:
         "deliberately slow client from holding a connection open. Takes effect for the next upload.",
     )
     kernel.settings.declare(
+        HANDLER_TIMEOUT_KEY,
+        type=int,
+        default=DEFAULT_HANDLER_TIMEOUT_SECONDS,
+        doc="How many seconds a request handler may run before it is cancelled and the caller gets a 504 answer "
+        "(default 60; 0 means never). Cancelling it also gives back the database connection it holds, so one "
+        "handler that hangs cannot use up the connection pool and stop every other request. A handler is "
+        "also cancelled when its client disconnects. File uploads are not limited by this (see "
+        "`gateway_body_idle_timeout_seconds`). Takes effect for the next request.",
+    )
+    kernel.settings.declare(
         ACCESS_LOG_KEY,
         default=DEFAULT_ACCESS_LOG_MODE,
         doc="Where each request is logged: `file` (the default, only `logs/gateway.jsonl`), `console` (also the "
         "terminal or system journal when run with `arc run`; at thousands of requests a second this slows the "
         "server down), or `off`. The counts shown at /metrics are kept in every mode. Restart to apply.",
+        applies="restart",
     )
     kernel.settings.declare(
         RATE_LIMIT_ENABLED_KEY,
@@ -1815,6 +1881,7 @@ def register(kernel: Any) -> None:
         # protection.
         doc="Limits how many requests one visitor can make in a time window (set by the next two settings). "
         "Signed-in users are counted by user, everyone else by network address.",
+        applies="restart",
     )
     kernel.settings.declare(
         RATE_LIMIT_REQUESTS_KEY,
@@ -1822,12 +1889,14 @@ def register(kernel: Any) -> None:
         default=DEFAULT_RATE_LIMIT_REQUESTS,
         doc="How many requests one visitor may make in one window (see `gateway_rate_limit_window_seconds`) before "
         "getting a 429 'too many requests' answer.",
+        applies="restart",
     )
     kernel.settings.declare(
         RATE_LIMIT_WINDOW_SECONDS_KEY,
         type=int,
         default=DEFAULT_RATE_LIMIT_WINDOW_SECONDS,
         doc="The length, in seconds, of the window used by the request limit.",
+        applies="restart",
     )
     kernel.settings.declare(
         RATE_LIMIT_FLOOD_REQUESTS_KEY,
@@ -1839,6 +1908,7 @@ def register(kernel: Any) -> None:
         "`gateway_rate_limit_requests`. Counted per web server process. Networks listed in "
         "`gateway_rate_limit_exempt` are not counted; list an office that sends a lot of traffic through one "
         "public address there, or raise this number.",
+        applies="restart",
     )
     kernel.settings.declare(
         RATE_LIMIT_EXEMPT_KEY,
@@ -1847,6 +1917,7 @@ def register(kernel: Any) -> None:
         "whose many users share one public address. These networks are also not held to the failed-login "
         "limit. Signed-in users keep their own limit. Behind nginx, set `gateway_trusted_proxies` first, or "
         "the address ARC sees is nginx's own.",
+        applies="restart",
     )
     kernel.settings.declare(
         MAINTENANCE_MODE_KEY,

@@ -60,6 +60,11 @@ _access_logger = logging.getLogger(ACCESS_LOGGER_NAME)
 ACCESS_LOG_MODES = ("file", "console", "off")
 DEFAULT_ACCESS_LOG_MODE = "file"
 
+#: scope["state"] key: set by identity_middleware when resolving the caller failed because something it depends on
+#: was UNAVAILABLE (the exception says `http_status = 503` of itself: pgdb's database-unreachable errors,
+#: PoolExhausted). Holds that exception. The dispatcher then answers a 401/403 with 503 instead.
+IDENTITY_UNAVAILABLE_STATE = "arc_identity_unavailable"
+
 
 def apply_access_log_mode(mode: str) -> None:
     """Route access lines for `mode` and reject an unknown value loudly.
@@ -301,17 +306,44 @@ def tracing_middleware(*, router: Any = None) -> Middleware:
     return middleware
 
 
+#: How long all the CSP extras of one response may take together. They are asked on every response and should
+#: answer from memory (filer's does); one that waits longer (a database read) is left out of this response.
+CSP_EXTRAS_TIMEOUT_SECONDS = 1.0
+
+#: A CSP extra that keeps failing is logged once per this many seconds, not once per response.
+_CSP_EXTRA_WARN_INTERVAL_SECONDS = 60.0
+_csp_extra_warned_at: dict[str, float] = {}
+
+
+def _csp_extra_failed(fn: Any, how: str, exc: BaseException | None) -> None:
+    name = f"{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', repr(fn))}"
+    now = time.monotonic()
+    warned = _csp_extra_warned_at.get(name)
+    if warned is not None and now - warned < _CSP_EXTRA_WARN_INTERVAL_SECONDS:
+        return
+    _csp_extra_warned_at[name] = now
+    _logger.warning(
+        "the CSP extra %s %s: its origins are left out (logged at most once a minute)", name, how,
+        exc_info=exc,
+    )
+
+
 async def _with_extras(policy: str, extras: list) -> str:
-    """`policy` with the origins every registered function asks for. A function that raises adds nothing."""
+    """`policy` with the origins every registered function asks for. A function that raises, or that has not
+    answered within CSP_EXTRAS_TIMEOUT_SECONDS (all of them together), adds nothing to this response."""
     from .csp import merge_sources
 
     merged: dict[str, list[str]] = {}
+    deadline = time.monotonic() + CSP_EXTRAS_TIMEOUT_SECONDS
     for fn in list(extras):
         try:
-            for name, origins in (await fn()).items():
+            sources = await asyncio.wait_for(fn(), max(deadline - time.monotonic(), 0.0))
+            for name, origins in sources.items():
                 merged.setdefault(name, []).extend(origins)
-        except Exception:  # noqa: BLE001 - a plugin's helper must never break a response
-            _logger.warning("a CSP extra failed: its origins are left out", exc_info=True)
+        except asyncio.TimeoutError:
+            _csp_extra_failed(fn, f"took over {CSP_EXTRAS_TIMEOUT_SECONDS:g}s", None)
+        except Exception as exc:  # noqa: BLE001 - a plugin's helper must never break a response
+            _csp_extra_failed(fn, "failed", exc)
     return merge_sources(policy, merged)
 
 
@@ -646,6 +678,7 @@ def identity_middleware(kernel: Any) -> Middleware:
                 return await app(scope, receive, send)
             authn_provider = kernel.get("authn") if kernel.has("authn") else None
             resolve = getattr(authn_provider, "resolve_identity", None)
+            unavailable: Exception | None = None
             try:
                 identity = await resolve(scope) if callable(resolve) else None
             except Exception as identity_exc:
@@ -673,7 +706,14 @@ def identity_middleware(kernel: Any) -> Middleware:
                     request_id=scope.get("state", {}).get("arc_request_id"),
                 )
                 identity = None
+                if getattr(identity_exc, "http_status", None) == 503:
+                    # Not "no valid credentials": the caller could not be identified at all just now. Still
+                    # anonymous (fail closed), but a refusal that follows from it becomes a 503 the caller can
+                    # retry, instead of a 401/403 a client reads as "signed out" (gateway._send_refusal).
+                    unavailable = identity_exc
             scope = {**scope, "state": {**scope.get("state", {}), "arc_identity": identity}}
+            if unavailable is not None:
+                scope["state"][IDENTITY_UNAVAILABLE_STATE] = unavailable
             await app(scope, receive, send)
 
         return wrapped
