@@ -167,6 +167,22 @@ RATE_LIMIT_ENABLED_KEY = "gateway_rate_limit_enabled"
 RATE_LIMIT_REQUESTS_KEY = "gateway_rate_limit_requests"
 RATE_LIMIT_WINDOW_SECONDS_KEY = "gateway_rate_limit_window_seconds"
 RATE_LIMIT_EXEMPT_KEY = "gateway_rate_limit_exempt"
+
+
+def _size_in_bytes(key: str, zero_means: str):
+    """A `check` for a setting that is a size in bytes: a whole number, 0 or more. Not a number at all is left to the
+    setting's own type check, which says so."""
+
+    def check(text: str) -> None:
+        try:
+            n = int(str(text).strip())
+        except ValueError:
+            return
+        if n < 0:
+            raise ValueError(f"{key}: {n} is not a size in bytes ({zero_means}).")
+
+    return check
+
 RATE_LIMIT_FLOOD_REQUESTS_KEY = "gateway_rate_limit_flood_requests"
 
 METRICS_TOKEN_KEY = "gateway_metrics_token"
@@ -1742,6 +1758,7 @@ def register(kernel: Any) -> None:
     # list support, so there's nothing to hand those two off to.
     kernel.settings.declare(
         CORS_ORIGINS_KEY,
+        type=str,
         doc="Which other websites may call this server from a browser (CORS). A comma-separated list of site "
         "addresses, or `*` for any site. If empty, other sites are not allowed.",
         applies="restart",
@@ -1772,6 +1789,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         CSP_KEY,
         default=DEFAULT_CSP,
+        type=str,
         doc="The Content-Security-Policy rule sent with pages: it tells the browser what a page may load. If "
         "empty, the header is not sent at all. The default only allows content from this site itself.",
         applies="restart",
@@ -1804,6 +1822,7 @@ def register(kernel: Any) -> None:
     )
     kernel.settings.declare(
         TRUSTED_PROXIES_KEY,
+        type=str,
         doc="The addresses of reverse proxies (such as nginx) in front of ARC that you trust, as a comma-separated "
         "list. Only a request that comes from one of them may say who the real visitor is. When ARC runs "
         "behind nginx on the same server, set it to `127.0.0.1`.",
@@ -1812,6 +1831,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         FORWARDED_HEADER_KEY,
         default="X-Forwarded-For",
+        type=str,
         doc="The name of the header in which a trusted reverse proxy such as nginx passes the visitor's real "
         "address. Used only when `gateway_trusted_proxies` is set.",
         applies="restart",
@@ -1833,6 +1853,7 @@ def register(kernel: Any) -> None:
         "worker for a moment (about 7 ms per MB), so keep it small. File uploads are not affected. Restart to "
         "apply.",
         applies="restart",
+        check=_size_in_bytes(MAX_JSON_BODY_BYTES_KEY, "use 0 for no separate ceiling"),
     )
     kernel.settings.declare(
         MAX_INFLIGHT_BODY_BYTES_KEY,
@@ -1843,6 +1864,7 @@ def register(kernel: Any) -> None:
         "use a lot of memory. A request that does not fit waits up to 5 seconds, then gets a 503 with a 'try "
         "again' hint. Restart to apply.",
         applies="restart",
+        check=_size_in_bytes(MAX_INFLIGHT_BODY_BYTES_KEY, "use 0 for no bound"),
     )
     kernel.settings.declare(
         BODY_IDLE_TIMEOUT_KEY,
@@ -1865,6 +1887,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         ACCESS_LOG_KEY,
         default=DEFAULT_ACCESS_LOG_MODE,
+        type=str,
         doc="Where each request is logged: `file` (the default, only `logs/gateway.jsonl`), `console` (also the "
         "terminal or system journal when run with `arc run`; at thousands of requests a second this slows the "
         "server down), or `off`. The counts shown at /metrics are kept in every mode. Restart to apply.",
@@ -1912,12 +1935,14 @@ def register(kernel: Any) -> None:
     )
     kernel.settings.declare(
         RATE_LIMIT_EXEMPT_KEY,
+        type=str,
         doc="Networks that are not counted by the request limit while their visitors are not signed in: a "
         "comma-separated list of addresses or ranges such as `203.0.113.0/24,10.1.2.3`. Useful for an office "
         "whose many users share one public address. These networks are also not held to the failed-login "
         "limit. Signed-in users keep their own limit. Behind nginx, set `gateway_trusted_proxies` first, or "
         "the address ARC sees is nginx's own.",
         applies="restart",
+        check=lambda text: parse_networks(RATE_LIMIT_EXEMPT_KEY, text),
     )
     kernel.settings.declare(
         MAINTENANCE_MODE_KEY,
@@ -1941,6 +1966,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         DEBUG_ROLES_KEY,
         default=DEFAULT_DEBUG_ROLES,
+        type=str,
         doc="Which roles see the technical detail when an unexpected server error (HTTP 500) happens, instead of a "
         "plain message. A comma-separated list of role names such as `Superuser,Support`. The default is "
         "`Superuser`. `*` means any signed-in user (never an anonymous visitor) and is reported at startup, "
@@ -1950,6 +1976,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         METRICS_TOKEN_KEY,
         default="",
+        type=str,
         doc="A password (bearer token) that must be sent to read `/metrics`, the page of server statistics. If "
         "empty, /metrics is open, so protect it with your network or reverse proxy instead. Takes effect right "
         "away.",

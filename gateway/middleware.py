@@ -496,7 +496,18 @@ def cors_middleware(allowed_origins: list[str] | None) -> Middleware:
     return middleware
 
 
-def csrf_middleware(kernel: Any, *, enabled: bool, header_name: bytes = b"x-csrf-token") -> Middleware:
+#: The routes a person reaches without a session, to get one or to get back in. A request to one of these is not a
+#: forged request riding a session cookie, whatever cookies it happens to carry.
+PRE_SESSION_PATHS = frozenset({"/login", "/forgot-password", "/reset-password"})
+
+
+def csrf_middleware(
+    kernel: Any,
+    *,
+    enabled: bool,
+    header_name: bytes = b"x-csrf-token",
+    exempt_paths: frozenset[str] = PRE_SESSION_PATHS,
+) -> Middleware:
     """Default on (see register()'s own comment for why) — matters for
     cookie-session auth, not bearer tokens, so most API-only deployments
     never notice it. When enabled,
@@ -529,12 +540,24 @@ def csrf_middleware(kernel: Any, *, enabled: bool, header_name: bytes = b"x-csrf
     request with no arc_session cookie is either a pre-session endpoint
     (login/forgot-password/reset-password) or authenticated via
     X-API-Key, and CSRF (a forged *browser* request riding an existing
-    session cookie) isn't a meaningful threat against either."""
+    session cookie) isn't a meaningful threat against either.
+
+    The pre-session endpoints (`exempt_paths`) are skipped even WITH an
+    arc_session cookie. A browser can hold a dead one - an expired session,
+    one left by another instance on the same host (cookies ignore the port,
+    so two ARC instances on 127.0.0.1 share them) - and the sign-in form
+    sends it along; checking the token against a session that no longer
+    exists refused every sign-in with "CSRF token missing or invalid" until
+    the cookie was cleared by hand, which a person cannot see to do. Skipping
+    them opens nothing: with no cookie they were never checked, and a forged
+    sign-in needs no cookie to forge."""
     unsafe_methods = {"POST", "PUT", "PATCH", "DELETE"}
 
     def middleware(app: ASGIApp) -> ASGIApp:
         async def wrapped(scope, receive, send):
             if not enabled or scope["type"] != "http" or scope["method"] not in unsafe_methods:
+                return await app(scope, receive, send)
+            if scope.get("path") in exempt_paths:
                 return await app(scope, receive, send)
 
             cookies = cookies_from_scope(scope)

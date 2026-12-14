@@ -34,7 +34,7 @@ def make_settings(root: Path) -> SettingsManager:
     (arc_dir / "arc.toml").write_text('[project]\nname = "t"\n[secrets]\nprovider = "local_file"\n')
     (arc_dir / "arc.mkey").write_text(stdlib_secrets.token_hex(32))
     settings = SettingsManager(arc_dir)
-    settings.declare(METRICS_TOKEN_KEY, default="")
+    settings.declare(METRICS_TOKEN_KEY, type=str, default="")
     return settings
 
 
