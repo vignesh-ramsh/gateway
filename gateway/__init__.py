@@ -1590,9 +1590,9 @@ class GatewayProvider:
 
         Caching: bytes are held in a small in-memory cache keyed by
         (path, mtime_ns) — a Vite build's hashed assets are immutable, and
-        re-reading them from disk per request was pure cost. index.html
-        gets `no-cache` (the entry point must always revalidate so a new
-        deploy is picked up); everything else — hashed filenames — gets a
+        re-reading them from disk per request was pure cost. index.html,
+        sw.js and *.webmanifest get `no-cache` (fixed names that must always
+        revalidate so a new deploy is picked up); everything else — hashed filenames — gets a
         long immutable lifetime, so the browser stops re-requesting
         entirely."""
         segments = [s for s in path.strip("/").split("/") if s]
@@ -1609,8 +1609,10 @@ class GatewayProvider:
             if not resolved.is_file():
                 return None
 
-        is_index = resolved.name == "index.html"
-        cache_control = "no-cache" if is_index else "public, max-age=31536000, immutable"
+        # Hashed build files never change under their name; the entry page, the service worker and the web
+        # manifest keep fixed names, so they must be re-checked each time or an update would never arrive.
+        unhashed = resolved.name in ("index.html", "sw.js") or resolved.suffix == ".webmanifest"
+        cache_control = "no-cache" if unhashed else "public, max-age=31536000, immutable"
 
         mtime_ns = resolved.stat().st_mtime_ns
         cache_key = str(resolved)
