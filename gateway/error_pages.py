@@ -125,3 +125,51 @@ async def send_error(
         )
         return
     await send_json(send, status_code, json_body, extra_headers=extra_headers)
+
+
+@cache
+def _render_running() -> bytes:
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>ARC</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    height: 100%; margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    background: #f6f7f5; color: #1c1f1d;
+  }
+  @media (prefers-color-scheme: dark) {
+    html, body { background: #141613; color: #e9ebe6; }
+  }
+  body { display: flex; align-items: center; justify-content: center; padding: 1.5rem; }
+  p { font-size: 1rem; opacity: 0.75; margin: 0; }
+</style>
+</head>
+<body>
+  <p>arc is running&hellip;</p>
+</body>
+</html>
+""".encode("utf-8")
+
+
+@cache
+def _running_page_csp() -> str:
+    return inline_page_csp(_render_running().decode("utf-8"))
+
+
+async def send_running_page(send) -> None:
+    """The plain status page bare `/` falls back to once nothing else claims it: no plugin owns
+    "/" itself, no `gateway_entry_point` is configured (or there's no identity to send through
+    it), and no plugin registered a login redirect for an unauthenticated visitor to land on
+    instead (gateway.set_login_redirect — normally authn, once installed). Always HTML: nothing
+    routes a JSON caller here, only a human opening the site's bare address in a browser."""
+    await send_bytes(
+        send, 200, _render_running(), content_type="text/html; charset=utf-8",
+        extra_headers={"Content-Security-Policy": _running_page_csp(), "Cache-Control": "no-store"},
+    )

@@ -498,7 +498,11 @@ def cors_middleware(allowed_origins: list[str] | None) -> Middleware:
 
 #: The routes a person reaches without a session, to get one or to get back in. A request to one of these is not a
 #: forged request riding a session cookie, whatever cookies it happens to carry.
-PRE_SESSION_PATHS = frozenset({"/login", "/forgot-password", "/reset-password"})
+#: /login/verify-mfa belongs here for the same reason /login itself does: it's the second
+#: half of ONE pre-session login attempt (the first half, /login, hands back the challenge this
+#: completes) — a caller on it has no session from THIS attempt yet, whatever stale arc_session
+#: cookie an earlier, possibly-expired login already left sitting in the browser.
+PRE_SESSION_PATHS = frozenset({"/login", "/login/verify-mfa", "/forgot-password", "/reset-password"})
 
 
 def csrf_middleware(

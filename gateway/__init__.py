@@ -32,6 +32,7 @@ import hmac
 import inspect
 import logging
 import mimetypes
+import re
 import traceback
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -75,7 +76,7 @@ from .middleware import (
     tracing_middleware,
 )
 from .deadline import ClientGone, HandlerTimeout, run_handler
-from .error_pages import send_error
+from .error_pages import send_error, send_running_page
 from .health import HEALTH_PATHS, ReadinessProbe
 from .health import serve as serve_health
 from .openapi import build_openapi_spec, render_openapi_css, render_openapi_html
@@ -215,7 +216,12 @@ DEFAULT_DEBUG_ROLES = "Superuser"
 
 MAINTENANCE_MODE_KEY = "gateway_maintenance_mode"
 ENTRY_POINT_KEY = "gateway_entry_point"
-DEFAULT_ENTRY_POINT = "/admin/login"
+# Where an AUTHENTICATED visitor lands on "/" — an unauthenticated one is sent to whichever
+# plugin called set_login_redirect (authn, once installed) instead, never here; see
+# GatewayProvider._dispatch_routed's "/" handling. "/admin/" (the health overview is its default
+# landing route client-side) rather than a deeper path, so this stays correct if admin's own
+# default-page choice ever changes.
+DEFAULT_ENTRY_POINT = "/admin/"
 # 300 req/60s (5/sec sustained) — generous enough that normal admin-console
 # usage (a page load firing several requests near-simultaneously, infinite
 # scroll, debounced search/sort) never approaches it; only sustained
@@ -322,8 +328,8 @@ def _caller_gets_debug_detail(kernel: Any, identity: Any) -> bool:
 
 
 def entry_point_target(value: object) -> str | None:
-    """Where the site's own address (`/`) sends people, from `gateway_entry_point`: a path on this site
-    (`/admin/login`) or a full `http(s)://` address. Empty means no entry point (`/` is a plain 404, as before).
+    """A redirect target naming only a path on this site (`/admin/`) or a full `http(s)://` address — the
+    shape both `gateway_entry_point` and GatewayProvider.set_login_redirect need. Empty means no target.
     Anything else (no leading slash, `//other.site` which a browser reads as another host, a backslash, a control
     character, or a scheme such as `javascript:`) is refused rather than guessed at, so it is never put into a
     redirect."""
@@ -336,6 +342,27 @@ def entry_point_target(value: object) -> str | None:
     if (lowered.startswith("https://") or lowered.startswith("http://")) and " " not in text:
         return text
     return None
+
+
+#: A content-hash segment right before the extension — "-DbqLRHOG" in "index-DbqLRHOG.js",
+#: "-C38fXH4l" in "inter-latin-400-normal-C38fXH4l.woff2" — Vite's own convention and esbuild/
+#: Rollup's default, which is as close to a de facto standard as bundler output has. 8+ chars
+#: keeps this from also matching an ordinary short, hyphenated word; the residual false-positive
+#: risk (a plugin's OWN fixed-name static file that happens to end in an 8+ character word after
+#: a hyphen, e.g. "icon-filename.svg") is real but narrow, and squarely in that plugin's own
+#: control to avoid — the alternative, a false NEGATIVE on a real hash, is both more likely (a
+#: short hash can be all-letters, e.g. the "DbqLRHOG" example above has no digit, so requiring one
+#: would misclassify real Vite output) and worse (quietly caching a file that already changed).
+_HASHED_ASSET_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9.]+$")
+
+
+def _looks_content_hashed(filename: str) -> bool:
+    """Whether `filename` looks like it carries its own content hash (see _HASHED_ASSET_RE) — the
+    one thing that makes caching a static SPA asset forever actually safe: a build that changes a
+    hashed file's content always gives it a new name too, so nothing already cached by the old
+    name is ever served stale. A fixed name (this plugin's own index.html, or any other asset
+    without one) is never safe to assume that about, hashed-looking or not."""
+    return bool(_HASHED_ASSET_RE.search(filename))
 
 
 class GatewayProvider:
@@ -374,6 +401,13 @@ class GatewayProvider:
         self._spa_mounts: dict[str, Path] = {}
         # path -> (mtime_ns, bytes, content_type); see _try_serve_spa.
         self._spa_file_cache: dict[str, tuple[int, bytes, str]] = {}
+        #: SPA prefixes an unauthenticated GET may not load (protect_spa) — redirected to
+        #: self._login_redirect (or "/" if nothing registered one) instead of served.
+        self._spa_guards: set[str] = set()
+        #: Where an unauthenticated visitor goes, site-wide: the one login page this site has,
+        #: set once at boot by whichever plugin owns it (authn, normally — set_login_redirect).
+        #: None means no such page is installed.
+        self._login_redirect: str | None = None
         self._extra_middlewares: list[Callable[[ASGIApp], ASGIApp]] = []
         self._built_app: ASGIApp | None = None
         self._cors_origins = cors_origins or []
@@ -868,6 +902,30 @@ class GatewayProvider:
     def spa_mounts(self) -> dict[str, Path]:
         return dict(self._spa_mounts)
 
+    def protect_spa(self, prefix: str) -> None:
+        """Require an authenticated caller for `prefix`'s SPA mount (mount_spa first): a GET with
+        no resolved identity is redirected (302) to the site's login page (set_login_redirect) —
+        or to "/" if no plugin has registered one — instead of being served the SPA shell.
+
+        Deliberately does not take a redirect target itself: the destination is one, site-wide
+        choice (set_login_redirect), not a per-mount one, so every protected area sends an
+        unauthenticated visitor to the same place."""
+        prefix = prefix.strip("/")
+        if prefix not in self._spa_mounts:
+            raise RouterError(f"cannot protect SPA prefix '{prefix}': it is not mounted (mount_spa first)")
+        self._spa_guards.add(prefix)
+
+    def set_login_redirect(self, path: str) -> None:
+        """Set the site's one login page — where an unauthenticated visitor is sent, at a
+        protected SPA mount (protect_spa) or at the bare site address ("/"). Called once at boot
+        by the plugin that owns it (authn's register()); a second call overwrites it, so only one
+        plugin should normally call this. `path` must be a path on this site ("/authn"), not a
+        full address — the same shape entry_point_target already validates for `gateway_entry_point`."""
+        target = entry_point_target(path)
+        if target is None or not target.startswith("/"):
+            raise RouterError(f"invalid login redirect: {path!r} — must be a path on this site")
+        self._login_redirect = target
+
     def add_middleware(self, middleware: Callable[[ASGIApp], ASGIApp]) -> None:
         """Append a middleware, innermost of any added so far (closest to routing)."""
         self._extra_middlewares.append(middleware)
@@ -1114,18 +1172,42 @@ class GatewayProvider:
             return
 
         if path == "/" and method in ("GET", "HEAD"):
-            entry = entry_point_target(self._kernel.settings.get(ENTRY_POINT_KEY))
-            # a plugin that serves "/" itself keeps it: the entry point only fills the gap when nothing answers
-            if entry is not None and self._router.match(method, "/").route is None:
+            # a plugin that serves "/" itself keeps it: nothing below fills the gap unless nothing answers
+            if self._router.match(method, "/").route is None:
+                identity = scope.get("state", {}).get("arc_identity")
+                # authenticated: gateway_entry_point: unauthenticated: the one login page this
+                # site has (set_login_redirect), if any plugin installed one
+                target = (
+                    entry_point_target(self._kernel.settings.get(ENTRY_POINT_KEY))
+                    if identity is not None
+                    else self._login_redirect
+                )
+                if target is not None:
+                    await send_bytes(
+                        send,
+                        302,
+                        b"",
+                        extra_headers={"Location": target, "Cache-Control": "no-store"},
+                    )
+                    return
+                if method == "GET":
+                    await send_running_page(send)
+                    return
+
+        if method == "GET" and self._spa_mounts:
+            first_segment = next((s for s in path.strip("/").split("/") if s), None)
+            if (
+                first_segment is not None
+                and first_segment in self._spa_guards
+                and scope.get("state", {}).get("arc_identity") is None
+            ):
                 await send_bytes(
                     send,
                     302,
                     b"",
-                    extra_headers={"Location": entry, "Cache-Control": "no-store"},
+                    extra_headers={"Location": self._login_redirect or "/", "Cache-Control": "no-store"},
                 )
                 return
-
-        if method == "GET" and self._spa_mounts:
             spa_hit = await self._try_serve_spa(path)
             if spa_hit is not None:
                 body, content_type, cache_control = spa_hit
@@ -1589,10 +1671,10 @@ class GatewayProvider:
         serves a file already inside the mount, never anything else.
 
         Caching: bytes are held in a small in-memory cache keyed by
-        (path, mtime_ns) — a Vite build's hashed assets are immutable, and
+        (path, mtime_ns) — a content-hashed asset (_looks_content_hashed) is immutable, and
         re-reading them from disk per request was pure cost. index.html,
-        sw.js and *.webmanifest get `no-cache` (fixed names that must always
-        revalidate so a new deploy is picked up); everything else — hashed filenames — gets a
+        sw.js, *.webmanifest, and any other fixed (non-hashed) filename get `no-cache` (must always
+        revalidate so a new deploy is picked up); a hashed filename gets a
         long immutable lifetime, so the browser stops re-requesting
         entirely."""
         segments = [s for s in path.strip("/").split("/") if s]
@@ -1611,7 +1693,16 @@ class GatewayProvider:
 
         # Hashed build files never change under their name; the entry page, the service worker and the web
         # manifest keep fixed names, so they must be re-checked each time or an update would never arrive.
-        unhashed = resolved.name in ("index.html", "sw.js") or resolved.suffix == ".webmanifest"
+        # "Hashed" is detected, not assumed from a fixed allowlist: a mounted SPA need not be a Vite build at
+        # all (mount_spa's own contract doesn't require it — see authn/ui's own from-scratch, bundler-free
+        # build), and even a Vite one ships some genuinely fixed-name files Vite itself doesn't hash (a
+        # public/ favicon copied through verbatim, e.g. admin/ui's arc.svg) — hardcoding "everything but
+        # these three names is immutable" silently cached those forever too, the same bug this fixes.
+        unhashed = (
+            resolved.name in ("index.html", "sw.js")
+            or resolved.suffix == ".webmanifest"
+            or not _looks_content_hashed(resolved.name)
+        )
         cache_control = "no-cache" if unhashed else "public, max-age=31536000, immutable"
 
         mtime_ns = resolved.stat().st_mtime_ns
@@ -1809,10 +1900,12 @@ def register(kernel: Any) -> None:
         ENTRY_POINT_KEY,
         type=str,
         default=DEFAULT_ENTRY_POINT,
-        doc="Where people land when they open this server's own address (the domain with nothing after it). The "
-        "default is the admin console's sign-in page, `/admin/login`. Give a path on this site (for example "
-        "`/portal`) or a full address (`https://app.example.com`). Empty turns it off, and the bare address then "
-        "shows a not-found page. A page that a plugin serves at `/` itself is never replaced. Takes effect right "
+        doc="Where an AUTHENTICATED visitor lands when they open this server's own address (the domain with "
+        "nothing after it) — the default is the admin console, `/admin/`. Give a path on this site (for example "
+        "`/portal`) or a full address (`https://app.example.com`). Empty turns it off, and an authenticated visitor "
+        "then sees the same plain status page an unauthenticated one with no login page installed would. An "
+        "unauthenticated visitor is never sent here — see gateway.set_login_redirect (authn's job, once "
+        "installed) for that. A page that a plugin serves at `/` itself is never replaced. Takes effect right "
         "away.",
     )
     kernel.settings.declare(
