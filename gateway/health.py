@@ -27,6 +27,7 @@ import logging
 import time
 from typing import Any, Awaitable, Callable
 
+from .errors import error_body, finish_error
 from .request import encode_json
 
 LIVENESS_PATH = "/healthz"
@@ -136,7 +137,7 @@ async def serve(
     """Answer one request to a health path. GET gets a body, HEAD the same headers without one."""
     method = scope["method"]
     if method not in ("GET", "HEAD"):
-        await _respond(send, 405, {"error": "method not allowed"}, head=False, allow="GET, HEAD")
+        await _respond(send, 405, error_body(405), head=False, allow="GET, HEAD")
         return
     if scope["path"] == LIVENESS_PATH:
         await _respond(send, 200, {"status": "ok"}, head=method == "HEAD")
@@ -158,7 +159,7 @@ async def _respond(
     head: bool,
     allow: str | None = None,
 ) -> None:
-    body = encode_json(content)
+    body = encode_json(finish_error(status, content))
     headers = [
         (b"content-type", b"application/json"),
         (b"content-length", str(len(body)).encode()),

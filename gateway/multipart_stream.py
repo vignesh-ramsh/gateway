@@ -47,7 +47,8 @@ from typing import Any
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import MultipartParser, parse_options_header
 
-from .multipart import _extract_boundary
+from .errors import error_body
+from .multipart import _extract_boundary, file_too_large, invalid_upload
 from .request import ClientDisconnected, HTTPError, Request
 
 #: Disk writes (and the hash) happen in batches of about this many bytes: one thread hop per batch.
@@ -59,6 +60,18 @@ SPOOL_SUFFIX = ".part"
 
 
 @dataclass
+class UploadNoRoom(Exception):
+    """The disk is full. Capacity, not a bug: answered 503 with Retry-After."""
+
+    http_status = 503
+    http_code = "unavailable"
+    public_message = "The server cannot accept uploads right now. Try again later."
+    retry_after = 60
+
+    def __init__(self) -> None:
+        super().__init__("no room left on the disk to receive an upload")
+
+
 class SpooledFile:
     """A file part that has been written to disk. `path` is the temporary file (yours to move or delete);
     `sha256` is the hex digest of exactly the bytes in it."""
@@ -206,9 +219,9 @@ class _Collector:
     def on_part_begin(self) -> None:
         self._parts += 1
         if self._parts > self.max_parts:
-            raise HTTPError(
-                400, {"error": "too many parts in the multipart body", "limit": self.max_parts}
-            )
+            raise HTTPError(400, error_body(
+                400, f"Too many parts in one upload (limit: {self.max_parts}).", "too_many_files", limit=self.max_parts
+            ))
         self._headers = {}
 
     def on_header_begin(self) -> None:
@@ -227,11 +240,11 @@ class _Collector:
     def on_headers_finished(self) -> None:
         disposition = self._headers.get(b"content-disposition")
         if disposition is None:
-            raise HTTPError(400, {"error": "malformed multipart part: missing Content-Disposition"})
+            raise invalid_upload()
         _kind, params = parse_options_header(disposition)
         raw_name = params.get(b"name")
         if raw_name is None:
-            raise HTTPError(400, {"error": "malformed multipart part: missing name"})
+            raise invalid_upload()
         name = raw_name.decode("utf-8", errors="replace")
         raw_filename = params.get(b"filename")
         if raw_filename is None:
@@ -239,9 +252,9 @@ class _Collector:
             self._text = bytearray()
             return
         if len(self.sinks) >= self.max_files:
-            raise HTTPError(
-                400, {"error": "too many files in the multipart body", "limit": self.max_files}
-            )
+            raise HTTPError(400, error_body(
+                400, f"Too many files in one upload (limit: {self.max_files}).", "too_many_files", limit=self.max_files
+            ))
         content_type = self._headers.get(b"content-type", b"application/octet-stream").decode(
             "latin-1"
         )
@@ -265,21 +278,17 @@ class _Collector:
         if self._sink is not None:
             sink = self._sink
             if sink.size + (end - start) > self.max_file_bytes:
-                raise HTTPError(
-                    413, {"error": "file too large", "limit_bytes": self.max_file_bytes}
-                )
+                raise file_too_large(self.max_file_bytes)
             sink.add(data[start:end])
         elif self._text_name is not None:
             self._text += data[start:end]
             if len(self._text) > self.max_field_bytes:
-                raise HTTPError(
+                raise HTTPError(413, error_body(
                     413,
-                    {
-                        "error": "form field too large",
-                        "field": self._text_name,
-                        "limit_bytes": self.max_field_bytes,
-                    },
-                )
+                    f"A form field is too large (limit: {self.max_field_bytes} bytes).",
+                    field=self._text_name,
+                    limit_bytes=self.max_field_bytes,
+                ))
 
     def on_part_end(self) -> None:
         if self._sink is not None:
@@ -325,7 +334,7 @@ async def read_multipart_stream(
     `spool_dir` is where file parts are written (created 0700 if missing). `max_file_bytes` bounds each
     file; going over raises HTTPError 413 as soon as it is crossed. `check_file(field, filename, content_type)`,
     when given, is called as each file part's headers arrive, before any of it is written: raise to refuse it. Raises HTTPError for a malformed body, a
-    breached limit or a stalled client, `ClientDisconnected` when the client leaves, and HTTPError 507 when the
+    breached limit or a stalled client, `ClientDisconnected` when the client leaves, and UploadNoRoom (503) when the
     disk is full; whichever it is, no temporary file is left behind."""
     if request.stream is None:
         raise RuntimeError("read_multipart_stream needs a route registered with stream_body=True")
@@ -348,18 +357,14 @@ async def read_multipart_stream(
             try:
                 parser.write(chunk)
             except MultipartParseError as exc:
-                raise HTTPError(
-                    400, {"error": "malformed multipart body", "detail": str(exc)}
-                ) from exc
+                raise invalid_upload() from exc
             await _flush(collector, flush_bytes)
         try:
             parser.finalize()
         except MultipartParseError as exc:
-            raise HTTPError(400, {"error": "malformed multipart body", "detail": str(exc)}) from exc
+            raise invalid_upload() from exc
         if not collector.ended:
-            raise HTTPError(
-                400, {"error": "malformed multipart body: it ended before the closing boundary"}
-            )
+            raise invalid_upload()
         for sink in collector.sinks:
             await _in_thread(lambda sink=sink: sink.close(sync=True))
             spooled.append(
@@ -392,9 +397,7 @@ async def _in_thread(function: Any) -> None:
         await asyncio.to_thread(function)
     except OSError as exc:
         if exc.errno in (errno.ENOSPC, errno.EDQUOT):
-            raise HTTPError(
-                507, {"error": "the server has no room left to receive this upload"}
-            ) from exc
+            raise UploadNoRoom() from exc
         raise
 
 

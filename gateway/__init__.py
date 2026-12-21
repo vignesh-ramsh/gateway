@@ -77,6 +77,7 @@ from .middleware import (
 )
 from .deadline import ClientGone, HandlerTimeout, run_handler
 from .error_pages import send_error, send_running_page
+from .errors import describe_validation, error_body, finish_error
 from .health import HEALTH_PATHS, ReadinessProbe
 from .health import serve as serve_health
 from .openapi import build_openapi_spec, render_openapi_css, render_openapi_html
@@ -1075,6 +1076,9 @@ class GatewayProvider:
         gateway_debug_roles (any real identity, by default) gets the
         exception type/message/traceback instead, with known secrets
         redacted and file paths shortened to the project root first."""
+        if getattr(exc, "public_message", None) and getattr(exc, "http_status", None):
+            await self._send_public_error(send, scope, exc, method, path)
+            return
         _logger.exception("unhandled exception in %s %s", method, path)
         # Counted, fingerprinted and (when configured) sent to the error tracker. The route TEMPLATE
         # (`/employee/{id}/documents`), never the raw path: ids in a path are data, and grouping needs
@@ -1091,9 +1095,29 @@ class GatewayProvider:
         if _caller_gets_debug_detail(self._kernel, identity):
             raw = f"{type(exc).__name__}: {exc}\n\n{traceback.format_exc()}"
             detail = _redact_known_secrets(_shorten_project_paths(raw, self._kernel), self._kernel)
-            await send_json(send, 500, {"error": "internal server error", "detail": detail})
+            await send_json(send, 500, error_body(500, detail=detail))
         else:
-            await send_json(send, 500, {"error": "internal server error"})
+            await send_json(send, 500, error_body(500))
+
+    async def _send_public_error(self, send: Callable, scope: dict, exc: Exception, method: str, path: str) -> None:
+        """An exception that says how it should be answered (see gateway.errors): the caller gets its
+        status, code and sentence, the log gets the developer's full message."""
+        level = getattr(exc, "http_log_level", logging.WARNING)
+        status = exc.http_status
+        _logger.log(
+            level,
+            "%s for %s %s [request %s]: %s: %s",
+            status, method, path, scope.get("state", {}).get("arc_request_id"), type(exc).__name__, exc,
+        )
+        retry_after = getattr(exc, "retry_after", None)
+        extra = getattr(exc, "http_extra", None) or {}
+        await send_error(
+            send,
+            scope,
+            status,
+            error_body(status, exc.public_message, getattr(exc, "http_code", None), **extra),
+            extra_headers={"Retry-After": str(int(retry_after))} if retry_after else None,
+        )
 
     def is_rate_limit_exempt(self, client_ip: str | None) -> bool:
         """Is `client_ip` in a network listed in `gateway_rate_limit_exempt`? The list of networks an
@@ -1111,11 +1135,11 @@ class GatewayProvider:
         errors carry one)."""
         _logger.warning("503 for %s %s: %s: %s", method, path, type(exc).__name__, exc)
         retry_after = getattr(exc, "retry_after", None)
-        detail = getattr(exc, "http_detail", None) or "the server is busy — retry shortly"
+        message = getattr(exc, "http_detail", None)
         await send_json(
             send,
             503,
-            {"error": "service temporarily unavailable", "detail": detail},
+            error_body(503, message),
             extra_headers={"Retry-After": str(int(retry_after))} if retry_after else None,
         )
 
@@ -1166,7 +1190,7 @@ class GatewayProvider:
                 send,
                 scope,
                 503,
-                {"error": "service unavailable", "reason": "maintenance"},
+                error_body(503, "Down for maintenance. We'll be back shortly.", "maintenance"),
                 extra_headers={"Retry-After": "120"},
             )
             return
@@ -1223,13 +1247,13 @@ class GatewayProvider:
         match = self._router.match(method, path)
 
         if match.route is None and not match.allowed_methods:
-            await send_error(send, scope, 404, {"error": "not found", "path": path})
+            await send_error(send, scope, 404, error_body(404))
             return
         if match.route is None:
             await send_json(
                 send,
                 405,
-                {"error": "method not allowed", "allowed": sorted(match.allowed_methods)},
+                error_body(405, allowed=sorted(match.allowed_methods)),
                 extra_headers={"Allow": ", ".join(sorted(match.allowed_methods))},
             )
             return
@@ -1265,7 +1289,9 @@ class GatewayProvider:
                     route.authorize(build_request(b""))
                 declared = declared_body_length(scope)
                 if declared is not None and declared > ceiling:
-                    raise HTTPError(413, {"error": "payload too large", "limit_bytes": ceiling})
+                    raise HTTPError(413, error_body(
+                        413, f"The request is too large (limit: {ceiling} bytes).", limit_bytes=ceiling
+                    ))
                 stream = BodyStream(
                     receive,
                     max_bytes=ceiling,
@@ -1300,7 +1326,12 @@ class GatewayProvider:
                 await send_error(send, scope, exc.status_code, exc.detail)
                 return
             except Exception as exc:
-                await send_json(send, 422, {"error": "validation failed", "detail": str(exc)})
+                _logger.warning("400 for %s %s: %s", method, path, exc)
+                if str(exc).startswith("malformed JSON"):
+                    body = error_body(400, "The request body is not valid JSON.", "invalid_json")
+                else:
+                    body = error_body(400, describe_validation(str(exc)), "invalid_arguments")
+                await send_error(send, scope, 400, body)
                 return
 
         timeout = route.handler_timeout
@@ -1319,7 +1350,7 @@ class GatewayProvider:
         except HandlerTimeout as exc:
             _logger.error("handler timed out after %gs and was cancelled: %s %s", exc.seconds, method, path)
             await send_error(
-                send, scope, 504, {"error": "gateway timeout", "timeout_seconds": exc.seconds},
+                send, scope, 504, error_body(504),
             )
             return
         except ClientGone:
@@ -1342,7 +1373,7 @@ class GatewayProvider:
                 await send_file(send, result, scope)
             except FileNotFoundError:
                 # raised before anything was sent: the file is gone from disk, so this is an ordinary 404
-                await send_error(send, scope, 404, {"error": "not found"})
+                await send_error(send, scope, 404, error_body(404))
             return
 
         if isinstance(result, StreamResponse):
@@ -1369,7 +1400,7 @@ class GatewayProvider:
                     await send(
                         {
                             "type": "http.response.body",
-                            "body": encode_json({"error": "internal server error"}) + b"\n",
+                            "body": encode_json(finish_error(500, error_body(500))) + b"\n",
                             "more_body": False,
                         }
                     )
@@ -1773,10 +1804,7 @@ class GatewayProvider:
             """The route table is a map of the whole API, admin console included - not for anonymous
             callers unless the operator opened it (gateway_openapi_public)."""
             if request.identity is None and not self._kernel.settings.get(OPENAPI_PUBLIC_KEY):
-                raise HTTPError(
-                    401,
-                    {"error": "authentication required", "detail": "sign in to read the API documentation"},
-                )
+                raise HTTPError(401, error_body(401))
 
         async def _openapi_handler(request: Request) -> EncodedJSON:
             _require_signed_in(request)

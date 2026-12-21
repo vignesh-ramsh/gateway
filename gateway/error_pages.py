@@ -24,12 +24,19 @@ gateway's error handling has to know this module exists.
 from __future__ import annotations
 
 from functools import cache
+from html import escape
 from typing import Any
 
 from .csp import inline_page_csp
+from .errors import current_request_id
 from .request import get_header, send_bytes, send_json
 
 _PAGES: dict[int, tuple[str, str, str]] = {
+    401: (
+        "Sign in required",
+        "401",
+        "Sign in to view this page.",
+    ),
     404: (
         "Page not found",
         "404",
@@ -118,8 +125,14 @@ async def send_error(
     sites — identical JSON behavior for anything that isn't a browser
     navigating to one of the three status codes above."""
     if status_code in _PAGES and _wants_html(scope):
+        page = _render(status_code)
+        request_id = current_request_id.get()
+        if request_id:
+            # no new style, so the page's hashed <style> and its policy are unchanged
+            reference = f"<p><small>Reference: {escape(request_id)}</small></p>\n  </div>\n</body>"
+            page = page.replace(b"  </div>\n</body>", reference.encode("utf-8"))
         await send_bytes(
-            send, status_code, _render(status_code), content_type="text/html; charset=utf-8",
+            send, status_code, page, content_type="text/html; charset=utf-8",
             # the page's one inline <style> is allowed by hash; the site-wide policy would block it
             extra_headers={**(extra_headers or {}), "Content-Security-Policy": _page_csp(status_code)},
         )

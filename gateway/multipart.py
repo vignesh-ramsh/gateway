@@ -17,7 +17,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .errors import error_body
 from .request import HTTPError
+
+
+def invalid_upload() -> HTTPError:
+    return HTTPError(400, error_body(400, "The upload is not valid.", "invalid_upload"))
+
+
+def file_too_large(limit: int) -> HTTPError:
+    message = f"The file is too large (limit: {limit} bytes)."
+    return HTTPError(413, error_body(413, message, "file_too_large", limit_bytes=limit))
 
 
 @dataclass
@@ -59,13 +69,13 @@ def parse_multipart_form(body: bytes, content_type: str) -> MultipartForm:
 
         header_blob, sep, content = raw.partition(b"\r\n\r\n")
         if not sep:
-            raise HTTPError(400, {"error": "malformed multipart part: no header/body separator"})
+            raise invalid_upload()
 
         headers = _parse_part_headers(header_blob)
         disposition = headers.get("content-disposition", "")
         name = _param(disposition, "name")
         if name is None:
-            raise HTTPError(400, {"error": "malformed multipart part: missing name"})
+            raise invalid_upload()
 
         filename = _param(disposition, "filename")
         if filename is not None:
@@ -92,12 +102,12 @@ _MAX_BOUNDARY_LENGTH = 70
 
 def _extract_boundary(content_type: str) -> bytes:
     if "boundary=" not in content_type:
-        raise HTTPError(400, {"error": "missing multipart boundary"})
+        raise invalid_upload()
     boundary = content_type.split("boundary=", 1)[1].split(";", 1)[0].strip()
     if boundary.startswith('"') and boundary.endswith('"'):
         boundary = boundary[1:-1]
     if not boundary or len(boundary) > _MAX_BOUNDARY_LENGTH:
-        raise HTTPError(400, {"error": "invalid multipart boundary"})
+        raise invalid_upload()
     return boundary.encode("latin-1")
 
 

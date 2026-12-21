@@ -44,6 +44,7 @@ from typing import Any, Awaitable, Callable
 
 from arc.expiring import Pruner
 
+from .errors import current_request_id, error_body
 from .request import cookies_from_scope, get_header, headers_from_scope, send_json
 
 _logger = logging.getLogger("gateway")
@@ -205,7 +206,11 @@ def request_id_middleware() -> Middleware:
                 await send(message)
 
             scope = {**scope, "state": {**scope.get("state", {}), "arc_request_id": request_id}}
-            await app(scope, receive, send_wrapper)
+            token = current_request_id.set(request_id)
+            try:
+                await app(scope, receive, send_wrapper)
+            finally:
+                current_request_id.reset(token)
 
         return wrapped
 
@@ -583,18 +588,10 @@ def csrf_middleware(
                 )
 
             if not valid:
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 403,
-                        "headers": [(b"content-type", b"application/json")],
-                    }
-                )
-                await send(
-                    {
-                        "type": "http.response.body",
-                        "body": b'{"error": "CSRF token missing or invalid"}',
-                    }
+                await send_json(
+                    send,
+                    403,
+                    error_body(403, "Your session could not be verified. Reload the page and try again.", "csrf_failed"),
                 )
                 return
 
@@ -1011,7 +1008,7 @@ def ip_flood_middleware(
                 await send_json(
                     send,
                     429,
-                    {"error": "rate limit exceeded", "code": "rate_limited"},
+                    error_body(429),
                     extra_headers={"Retry-After": str(window_seconds)},
                 )
                 return
@@ -1073,7 +1070,7 @@ def rate_limit_middleware(
                 await send_json(
                     send,
                     429,
-                    {"error": "rate limit exceeded", "code": "rate_limited"},
+                    error_body(429),
                     extra_headers={"Retry-After": str(window_seconds)},
                 )
                 return

@@ -104,7 +104,8 @@ async def test_a_handler_failing_because_the_database_is_down_gets_503_with_retr
     status, headers, body = await call(gateway_with(handler))
     assert status == 503
     assert headers["retry-after"] == str(pgdb.UNAVAILABLE_RETRY_AFTER_SECONDS)
-    assert body == {"error": "service temporarily unavailable", "detail": pgdb._UNAVAILABLE_DETAIL}
+    assert body.pop("request_id") == headers["x-request-id"]
+    assert body == {"error": pgdb._UNAVAILABLE_DETAIL, "code": "unavailable"}
 
 
 async def test_a_pool_that_is_full_still_says_busy():
@@ -113,7 +114,7 @@ async def test_a_pool_that_is_full_still_says_busy():
 
     status, headers, body = await call(gateway_with(handler))
     assert (status, headers["retry-after"]) == (503, "2")
-    assert body["detail"] == "the server is busy — retry shortly"
+    assert (body["error"], body["code"]) == ("The server is busy. Try again shortly.", "unavailable")
 
 
 async def test_any_other_error_is_still_a_500():

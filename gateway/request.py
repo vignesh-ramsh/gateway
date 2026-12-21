@@ -24,14 +24,20 @@ from urllib.parse import parse_qs
 
 import arc
 
+from .errors import error_body, finish_error
+
 
 class HTTPError(Exception):
     """Raise from a handler to produce a specific HTTP status + JSON body."""
 
     def __init__(self, status_code: int, detail: Any = None) -> None:
         self.status_code = status_code
-        self.detail = detail if detail is not None else {"error": _phrase(status_code)}
+        self.detail = detail if detail is not None else error_body(status_code)
         super().__init__(f"HTTP {status_code}: {self.detail}")
+
+
+def _too_large(limit: int) -> HTTPError:
+    return HTTPError(413, error_body(413, f"The request is too large (limit: {limit} bytes).", limit_bytes=limit))
 
 
 class ClientDisconnected(Exception):
@@ -70,7 +76,7 @@ class BodyStream:
         try:
             return await asyncio.wait_for(self._receive(), self.idle_timeout)
         except TimeoutError:
-            raise HTTPError(408, {"error": "the upload stalled", "idle_timeout_seconds": self.idle_timeout}) from None
+            raise HTTPError(408, error_body(408)) from None
 
     async def chunks(self) -> AsyncIterator[bytes]:
         """Each piece of the body as it arrives, until the last one. Raises HTTPError (413 over the ceiling,
@@ -84,7 +90,7 @@ class BodyStream:
             self.received += len(chunk)
             if self.max_bytes is not None and self.received > self.max_bytes:
                 self.finished = True  # the rest is drained by the gateway after the reply
-                raise HTTPError(413, {"error": "payload too large", "limit_bytes": self.max_bytes})
+                raise _too_large(self.max_bytes)
             if not message.get("more_body", False):
                 self.finished = True
             if chunk:
@@ -101,7 +107,7 @@ class BodyStream:
             total += len(chunk)
             if limit is not None and total > limit:
                 self.finished = True
-                raise HTTPError(413, {"error": "payload too large", "limit_bytes": limit})
+                raise _too_large(limit)
             parts.append(chunk)
         return b"".join(parts)
 
@@ -309,16 +315,9 @@ class Request:
         can neither log someone in (login CSRF) nor reach any other endpoint through its body. Every client ARC
         ships already sends the header."""
         if self.body and not is_json_media_type(self.headers.get("content-type")):
-            raise HTTPError(
-                415,
-                {
-                    "error": "unsupported media type",
-                    "code": "unsupported_media_type",
-                    "detail": "send the request body as JSON with the header 'Content-Type: application/json'",
-                },
-            )
+            raise HTTPError(415, error_body(415))
         if self.json_limit is not None and len(self.body) > self.json_limit:
-            raise HTTPError(413, {"error": "JSON body too large", "limit_bytes": self.json_limit})
+            raise _too_large(self.json_limit)
         if schema is not None:
             return arc.codec.decode(self.body, type=schema)
         return arc.codec.decode(self.body)
@@ -363,7 +362,7 @@ async def read_body(receive, *, max_bytes: int | None = None) -> bytes:
         if not message.get("more_body", False):
             break
     if exceeded:
-        raise HTTPError(413, {"error": "payload too large", "limit_bytes": max_bytes})
+        raise _too_large(max_bytes)
     return b"".join(chunks)
 
 
@@ -442,7 +441,7 @@ async def send_json(
     extra_headers: dict[str, str] | None = None,
     cookies: "list[Cookie] | None" = None,
 ) -> None:
-    body = encode_json(content)
+    body = encode_json(finish_error(status_code, content))
     await send_bytes(
         send,
         status_code,
