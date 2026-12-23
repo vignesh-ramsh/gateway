@@ -45,6 +45,25 @@ def _resolve_sibling_executable(name: str) -> str | None:
 RESPAWN_INTERVAL_SECONDS = 1.0
 
 
+#: Only source files restart the server: logs, uploads, UI sources, docs and generated stubs all change
+#: while it runs and must not. Test files are source, but nothing the server loads.
+RELOAD_IGNORE_PATTERNS = (r"(?<!\.py)$", r"^test_.*\.py$", r"^conftest\.py$")
+
+
+def _reload_options(root: Path | None) -> list[str]:
+    """What Granian watches with --reload: the kernel and the plugins, never the whole project folder
+    (its default), where the log files live."""
+    options: list[str] = []
+    for folder in ("arc", "plugins"):
+        if root is not None and (root / folder).is_dir():
+            options += ["--reload-paths", str(root / folder)]
+    for pattern in RELOAD_IGNORE_PATTERNS:
+        options += ["--reload-ignore-patterns", pattern]
+    # a half-saved file or a syntax error must not stop the server: the next save gets another try
+    options.append("--reload-ignore-worker-failure")
+    return options
+
+
 def build_granian_argv(
     granian_bin: str,
     target: str,
@@ -54,6 +73,7 @@ def build_granian_argv(
     workers: int,
     reload: bool = False,
     respawn: bool = True,
+    reload_root: Path | None = None,
 ) -> list[str]:
     """The Granian command line `serve` execs into. Pure, so it can be tested.
 
@@ -78,7 +98,7 @@ def build_granian_argv(
     if respawn:
         argv += ["--respawn-failed-workers", "--respawn-interval", str(RESPAWN_INTERVAL_SECONDS)]
     if reload:
-        argv.append("--reload")
+        argv += ["--reload", *_reload_options(reload_root)]
     return argv
 
 
@@ -87,7 +107,7 @@ def serve(
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8000, "--port"),
     workers: int = typer.Option(1, "--workers"),
-    reload: bool = typer.Option(False, "--reload", help="Restart on source changes (dev only)."),
+    reload: bool = typer.Option(False, "--reload", help="Restart when a .py file under arc/ or plugins/ changes (dev only)."),
     respawn: bool = typer.Option(
         True,
         "--respawn/--no-respawn",
@@ -123,7 +143,8 @@ def serve(
         raise typer.Exit(code=1)
 
     argv = build_granian_argv(
-        granian_bin, target, host=host, port=port, workers=workers, reload=reload, respawn=respawn
+        granian_bin, target, host=host, port=port, workers=workers, reload=reload, respawn=respawn,
+        reload_root=root,
     )
 
     console.print(f"[dim]$ {' '.join(argv)}[/dim]")
