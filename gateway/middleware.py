@@ -510,18 +510,37 @@ def cors_middleware(allowed_origins: list[str] | None) -> Middleware:
 PRE_SESSION_PATHS = frozenset({"/login", "/login/verify-mfa", "/forgot-password", "/reset-password"})
 
 
+#: The header an access key travels in (authn reads the same name). A request that has it is an access key request and
+#: nothing else: authn's resolve_identity uses the key, valid or not, and never falls back to the session cookie.
+API_KEY_HEADER = b"arc-api-key"
+
+
+def _without_session_cookie(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+    """`headers` with `arc_session` taken out of every Cookie header. Other cookies stay."""
+    kept = []
+    for name, value in headers:
+        if name.lower() == b"cookie":
+            pairs = (pair.strip() for pair in value.split(b";"))
+            value = b"; ".join(p for p in pairs if p and p.split(b"=", 1)[0].strip() != b"arc_session")
+            if not value:
+                continue
+        kept.append((name, value))
+    return kept
+
+
 def csrf_middleware(
     kernel: Any,
     *,
     enabled: bool,
-    header_name: bytes = b"x-csrf-token",
+    header_name: bytes = b"arc-csrf-token",
+    api_key_header: bytes = API_KEY_HEADER,
     exempt_paths: frozenset[str] = PRE_SESSION_PATHS,
 ) -> Middleware:
     """Default on (see register()'s own comment for why) — matters for
     cookie-session auth, not bearer tokens, so most API-only deployments
     never notice it. When enabled,
     unsafe methods carrying an `arc_session` cookie must also carry a
-    `X-CSRF-Token` header matching a `csrf_token` cookie (the standard
+    `arc-csrf-token` header matching a `csrf_token` cookie (the standard
     double-submit-cookie pattern) — STRENGTHENED to a signed double-
     submit when authn is installed: the expected header value is
     recomputed server-side from the session cookie itself
@@ -547,9 +566,17 @@ def csrf_middleware(
     itself permanently unreachable: a cookie that can only be minted by a
     successful login can't also be a prerequisite for calling it. A
     request with no arc_session cookie is either a pre-session endpoint
-    (login/forgot-password/reset-password) or authenticated via
-    X-API-Key, and CSRF (a forged *browser* request riding an existing
-    session cookie) isn't a meaningful threat against either.
+    (login/forgot-password/reset-password) or authenticated by an access
+    key, and CSRF (a forged *browser* request riding an existing session
+    cookie) isn't a meaningful threat against either.
+
+    A request with an `arc-api-key` header is not checked, and its
+    `arc_session` cookie is removed before anything else sees it, whatever
+    the method and whether or not the check is enabled. A client that keeps
+    cookies (a script that signed in earlier, Postman) used to be refused
+    for a cookie that would never have authenticated it. Removing it, not
+    just skipping the check, matters: /logout and /refresh read the cookie
+    themselves, and would otherwise act on it unchecked.
 
     The pre-session endpoints (`exempt_paths`) are skipped even WITH an
     arc_session cookie. A browser can hold a dead one - an expired session,
@@ -564,7 +591,12 @@ def csrf_middleware(
 
     def middleware(app: ASGIApp) -> ASGIApp:
         async def wrapped(scope, receive, send):
-            if not enabled or scope["type"] != "http" or scope["method"] not in unsafe_methods:
+            if scope["type"] != "http":
+                return await app(scope, receive, send)
+            if get_header(scope, api_key_header) is not None:
+                scope = {**scope, "headers": _without_session_cookie(scope["headers"])}
+                return await app(scope, receive, send)
+            if not enabled or scope["method"] not in unsafe_methods:
                 return await app(scope, receive, send)
             if scope.get("path") in exempt_paths:
                 return await app(scope, receive, send)
