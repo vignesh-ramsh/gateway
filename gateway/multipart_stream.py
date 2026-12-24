@@ -59,7 +59,6 @@ DEFAULT_MAX_FIELD_BYTES = 64 * 1024
 SPOOL_SUFFIX = ".part"
 
 
-@dataclass
 class UploadNoRoom(Exception):
     """The disk is full. Capacity, not a bug: answered 503 with Retry-After."""
 
@@ -72,6 +71,7 @@ class UploadNoRoom(Exception):
         super().__init__("no room left on the disk to receive an upload")
 
 
+@dataclass
 class SpooledFile:
     """A file part that has been written to disk. `path` is the temporary file (yours to move or delete);
     `sha256` is the hex digest of exactly the bytes in it."""
