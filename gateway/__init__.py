@@ -1072,6 +1072,10 @@ class GatewayProvider:
         gateway_debug_roles (any real identity, by default) gets the
         exception type/message/traceback instead, with known secrets
         redacted and file paths shortened to the project root first."""
+        # A package may have wrapped the connection guard's refusal in an error of its own.
+        refusal = arc.guard.refusal_in(exc)
+        if refusal is not None and not getattr(exc, "public_message", None):
+            exc = refusal
         if getattr(exc, "public_message", None) and getattr(exc, "http_status", None):
             await self._send_public_error(send, scope, exc, method, path)
             return

@@ -13,6 +13,6 @@ def project(tmp_path_factory):
         yield project
 
 
-@pytest.mark.parametrize("script", ["websockets"])
+@pytest.mark.parametrize("script", ["websockets", "blocked_addresses"])
 def test_live(project, script):
     project.run(Path(__file__).parent / "live" / f"{script}.py")
