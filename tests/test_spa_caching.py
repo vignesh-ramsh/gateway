@@ -1,6 +1,7 @@
-"""A mounted single-page app: hashed build files are cached for good; the files that keep one name are always re-checked.
+"""A mounted single-page app: build files with a hash in their name are cached for good; the files that keep one name are
+always re-checked.
 
-The service worker and the web manifest have fixed names. If the browser held them for a year, a new version
+The service worker, the web manifest and a logo have fixed names. If the browser held them for a year, a new version
 could never arrive, so they are served `no-cache` like the entry page."""
 
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ def app(tmp_path):
     (dist / "sw.js").write_text("self.addEventListener('install', () => self.skipWaiting());")
     (dist / "manifest.webmanifest").write_text('{"name": "x"}')
     (dist / "arc.svg").write_text("<svg/>")
-    (dist / "assets" / "index-abc123.js").write_text("console.log(1)")
+    (dist / "assets" / "index-DHDKVY9B.js").write_text("console.log(1)")
     gateway = GatewayProvider(SimpleNamespace(has=lambda _: False), rate_limit_enabled=False, access_log="off")
     gateway.mount_spa(dist, prefix="admin")
     return gateway
@@ -29,8 +30,8 @@ def app(tmp_path):
     ("/admin/", "no-cache"),
     ("/admin/sw.js", "no-cache"),
     ("/admin/manifest.webmanifest", "no-cache"),
-    ("/admin/assets/index-abc123.js", IMMUTABLE),
-    ("/admin/arc.svg", IMMUTABLE),
+    ("/admin/assets/index-DHDKVY9B.js", IMMUTABLE),
+    ("/admin/arc.svg", "no-cache"),
 ])
 async def test_each_file_gets_its_cache_rule(app, path, cache):
     body, _type, cache_control = await app._try_serve_spa(path)
