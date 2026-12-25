@@ -249,11 +249,6 @@ _WS_PUMP_HEALTHY_SECONDS = 30.0
 # up on that frame after this long rather than hold the task forever.
 _WS_SLOW_CLOSE_TIMEOUT_SECONDS = 5.0
 
-#: Below this length a "secret" is almost certainly a placeholder/empty
-#: value, not a real one — redacting it would risk blind-replacing short,
-#: unrelated substrings (a stray "1", an empty string matching everywhere)
-#: throughout the exception text instead of an actual leaked secret.
-_MIN_REDACTABLE_SECRET_LENGTH = 8
 
 
 def _shorten_project_paths(text: str, kernel: Any) -> str:
@@ -278,7 +273,8 @@ def _shorten_project_paths(text: str, kernel: Any) -> str:
 
 def _redact_known_secrets(text: str, kernel: Any) -> str:
     """Replaces any exact occurrence of a currently-declared secret
-    SETTING's real value (signing keys, DSNs, API tokens — anything this
+    SETTING's real value, or of the password inside one that is an address
+    (arc.errors.redact; signing keys, DSNs, API tokens — anything this
     app itself manages via kernel.settings.declare(..., secret=True))
     with a placeholder, before exception detail ever reaches a response.
     Deliberately narrow: this can't catch a secret that was never a
@@ -296,15 +292,15 @@ def _redact_known_secrets(text: str, kernel: Any) -> str:
     each). That let anyone able to trigger an error flood the reveal-only
     audit log and bury real superuser reveals underneath it — the exact
     thing METRICS_TOKEN_KEY's own comment above already refuses to do for
-    routine machine reads; it just hadn't been applied here."""
+    routine machine reads; it just hadn't been applied here.
+
+    When the secrets cannot be read, nobody can tell whether `text` holds one:
+    it is left out."""
     try:
         values = kernel.settings.secret_values_for_redaction()
     except Exception:
-        return text
-    for value in values:
-        if isinstance(value, str) and len(value) >= _MIN_REDACTABLE_SECRET_LENGTH:
-            text = text.replace(value, "***REDACTED***")
-    return text
+        return "The details are left out, because the secret settings could not be read. They are in the server's log."
+    return arc.errors.redact(text, values)
 
 
 def _caller_gets_debug_detail(kernel: Any, identity: Any) -> bool:

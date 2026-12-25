@@ -52,7 +52,6 @@ async def test_a_short_value_is_not_hidden_or_it_would_blank_out_ordinary_words(
     assert "the pump" in await failing(app(secrets=["the", ""]), "the pump", "root")
 
 
-@pytest.mark.xfail(strict=True, reason="known gap: the text is shown as it is when the settings store cannot be read")
 async def test_when_the_secrets_cannot_be_read_none_is_shown():
     gateway = app()
 
@@ -60,16 +59,15 @@ async def test_when_the_secrets_cannot_be_read_none_is_shown():
         raise OSError("the settings store is locked")
 
     gateway._kernel.settings.secret_values_for_redaction = unreadable
-    assert TOKEN not in await failing(gateway, f"refused {TOKEN}", "root")
+    text = await failing(gateway, f"refused {TOKEN}", "root")
+    assert TOKEN not in text and "They are in the server's log" in text
 
 
-@pytest.mark.xfail(strict=True, reason="known gap: the shorter secret is replaced first and leaves the rest of the longer one")
 async def test_a_secret_that_begins_like_another_is_hidden_whole():
     text = await failing(app(secrets=[TOKEN, TOKEN + "-and-the-rest"]), f"refused {TOKEN}-and-the-rest", "root")
     assert "and-the-rest" not in text
 
 
-@pytest.mark.xfail(strict=True, reason="known gap: only the whole value of a setting is looked for")
 async def test_the_password_inside_a_connection_address_is_hidden_on_its_own():
     text = await failing(app(secrets=["postgresql://arc:pa55word-x9@db.internal/arc"]), "password 'pa55word-x9' refused", "root")
     assert "pa55word-x9" not in text
