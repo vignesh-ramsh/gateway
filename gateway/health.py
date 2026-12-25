@@ -7,8 +7,10 @@ asks to decide whether to send traffic to, or restart, a gateway process.
 * `/healthz` (liveness): "this process is up and answering". Does no I/O at all, so it stays
   fast and green even when the database is down — a dead database is a reason to stop sending
   traffic (see `/readyz`), not to kill and restart every web worker.
-* `/readyz` (readiness): "this process can do its job right now" — 200 when PostgreSQL and
-  Redis (the ones that are installed) answer within a couple of seconds, 503 when one does not.
+* `/readyz` (readiness): "this process can do its job right now" — 503 when PostgreSQL does not
+  answer within a couple of seconds, else 200. Redis is asked too (when it is installed), but
+  without it most requests still work, so the status is then "degraded". What needs a lock across
+  processes or must clear a cached credential (signing in, revoking a session) answers 503 itself.
 
 Both are unauthenticated, so what they say is deliberately thin: a check is "ok", "failed" or
 "timeout", never the error text or the server version (those are logged, once per change).
@@ -34,18 +36,21 @@ LIVENESS_PATH = "/healthz"
 READINESS_PATH = "/readyz"
 HEALTH_PATHS = frozenset({LIVENESS_PATH, READINESS_PATH})
 
-#: The capabilities whose `health()` decides readiness. A gateway is useless without its
-#: database and its cache/lock store; the others (mail, filer, ...) degrade a feature, not the
-#: whole process.
+#: The capabilities whose `health()` is asked, and those a gateway is useless without. The others
+#: (mail, filer, ...) degrade a feature, not the whole process.
 READINESS_CAPABILITIES = ("pgdb", "redix")
+REQUIRED_CAPABILITIES = frozenset({"pgdb"})
 #: Longest a single check may take before it counts as "timeout". Checks run side by side.
 READINESS_CHECK_TIMEOUT_SECONDS = 2.0
+#: The same for one that is not required: a frozen Redis must not make the answer so late that the
+#: balancer gives up on it.
+OPTIONAL_CHECK_TIMEOUT_SECONDS = 0.5
 #: How long one readiness answer is reused.
 READINESS_CACHE_SECONDS = 1.0
 
 _logger = logging.getLogger("gateway.health")
 
-#: (ok?, {check name: "ok" | "failed" | "timeout"})
+#: (ready?, {check name: "ok" | "failed" | "timeout"})
 Readiness = tuple[bool, dict[str, str]]
 
 
@@ -84,7 +89,7 @@ class ReadinessProbe:
             outcomes = await asyncio.gather(*(self._one(n) for n in names))
             checks = dict(zip(names, outcomes))
             self._log_changes(checks)
-            self._answer = (all(v == "ok" for v in checks.values()), checks)
+            self._answer = (all(checks[n] == "ok" for n in REQUIRED_CAPABILITIES & checks.keys()), checks)
             self._answered_at = time.monotonic()
             return self._answer
         finally:
@@ -102,10 +107,11 @@ class ReadinessProbe:
         health = getattr(self._kernel.get(name), "health", None)
         if not callable(health):
             return "ok"  # nothing to ask: not a reason to be unready
+        timeout = self._timeout if name in REQUIRED_CAPABILITIES else min(self._timeout, OPTIONAL_CHECK_TIMEOUT_SECONDS)
         try:
-            result = await asyncio.wait_for(health(), timeout=self._timeout)
+            result = await asyncio.wait_for(health(), timeout=timeout)
         except asyncio.TimeoutError:
-            self._why[name] = f"no answer within {self._timeout:g}s"
+            self._why[name] = f"no answer within {timeout:g}s"
             return "timeout"
         except Exception as exc:  # noqa: BLE001 - whatever it is, the answer is "not ready"
             self._why[name] = f"{type(exc).__name__}: {exc}"
@@ -124,8 +130,9 @@ class ReadinessProbe:
                     _logger.info("readiness: %s is answering again", name)
                 else:
                     _logger.warning(
-                        "readiness: %s is %s (%s) — /readyz now answers 503",
+                        "readiness: %s is %s (%s) — /readyz now answers %s",
                         name, state, self._why.get(name, "no detail"),
+                        "503" if name in REQUIRED_CAPABILITIES else '200, "degraded"',
                     )
             self._last[name] = state
         self._why.clear()
@@ -143,10 +150,11 @@ async def serve(
         await _respond(send, 200, {"status": "ok"}, head=method == "HEAD")
         return
     ready, checks = await probe.check()
+    status = "unavailable" if not ready else "ok" if all(v == "ok" for v in checks.values()) else "degraded"
     await _respond(
         send,
         200 if ready else 503,
-        {"status": "ok" if ready else "unavailable", "checks": checks},
+        {"status": status, "checks": checks},
         head=method == "HEAD",
     )
 
