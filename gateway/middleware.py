@@ -832,7 +832,7 @@ def access_log_middleware(metrics: RequestMetrics, *, mode: str = DEFAULT_ACCESS
                             "status": status,
                             "duration_ms": round(duration_ms, 1),
                             "client_ip": state.get("arc_client_ip"),
-                            "identity": getattr(identity, "email", None),
+                            "identity": getattr(identity, "username", None) or getattr(identity, "email", None),
                         },
                     )
                 metrics.record(status, duration_ms, method)

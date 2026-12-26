@@ -57,7 +57,7 @@ async def main(check):
         names[fn] = next(w.name for w in arc.relay.whitelisted() if w.fn is fn)
 
     password = "Corr3ct-horse-" + secrets.token_hex(6)
-    user = {"email": "blocked@example.com", "status": "Active", "has_roles": []}
+    user = {"username": "blocked", "email": "blocked@example.com", "status": "Active", "has_roles": []}
     await arc.relay.save("_users", {**user, "password_hash": await arc.authn.hash_password(password)})
     async with http_client() as visitor, http_client() as signed_in:
         await signed_in.post("/login", json={"email": user["email"], "password": password})

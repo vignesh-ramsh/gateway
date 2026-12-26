@@ -25,7 +25,7 @@ async def listen(ws):
 
 async def sign_in(name):
     password = "Corr3ct-horse-" + secrets.token_hex(6)
-    user = {"email": f"{name}@example.com", "status": "Active", "has_roles": []}
+    user = {"username": name, "email": f"{name}@example.com", "status": "Active", "has_roles": []}
     await arc.relay.save("_users", {**user, "password_hash": await arc.authn.hash_password(password)})
     async with http_client() as client:
         response = await client.post("/login", json={"email": user["email"], "password": password})
