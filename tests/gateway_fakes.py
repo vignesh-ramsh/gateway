@@ -8,7 +8,7 @@ from gateway import GatewayProvider
 
 
 def person(name, *roles):
-    return SimpleNamespace(user_id=name, email=f"{name}@example.com", roles=list(roles))
+    return SimpleNamespace(user_id=name, username=name, email=f"{name}@example.com", roles=list(roles))
 
 
 class Authn:
