@@ -75,3 +75,56 @@ def test_mistakes_are_refused_at_start_up(app, dist):
     for address in ("https://elsewhere.example", "//elsewhere.example", "", "javascript:alert(1)"):
         with pytest.raises(RouterError):
             app.set_login_redirect(address)
+
+
+@pytest.fixture
+def guide(dist):
+    people = {"ann": person("ann", "Manager"), "sam": person("sam", "Superuser", "*"), "bo": person("bo", "Reader")}
+    gateway = make_gateway(people=people)
+    gateway.mount_spa(dist, "docs", trailing_slash=True)
+    gateway.protect_spa("docs", roles=["Superuser"])
+    gateway.mount_spa(dist, "reports")
+    gateway.protect_spa("reports", roles=["Manager"])
+    gateway.set_login_redirect("/authn/")
+    return gateway
+
+
+DOC_PATHS = ["/docs", "/docs/", "/docs/index.html", "/docs/assets/index-DHDKVY9B.js", "//docs/"]
+
+
+@pytest.mark.parametrize("path", DOC_PATHS)
+@pytest.mark.parametrize("who", ["ann", "bo"])
+async def test_a_person_without_the_role_is_refused_every_file(guide, path, who):
+    response = await request(guide, "GET", "http://testserver" + path, cookie=who)
+    assert response.status_code == 403
+    assert "the console" not in response.text and "its code" not in response.text
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("path", DOC_PATHS)
+async def test_a_role_limited_page_sends_a_visitor_to_sign_in(guide, path):
+    response = await request(guide, "GET", "http://testserver" + path)
+    assert (response.status_code, response.headers["location"]) == (302, "/authn/")
+
+
+async def test_the_role_opens_the_page_and_nobody_may_keep_a_copy(guide):
+    for path in ("/docs/", "/docs/assets/index-DHDKVY9B.js"):
+        response = await request(guide, "GET", path, cookie="sam")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+
+
+async def test_a_superuser_passes_any_role_limit_and_the_named_role_passes_its_own(guide):
+    for who in ("ann", "sam"):
+        assert (await request(guide, "GET", "/reports/", cookie=who)).text == "the console"
+
+
+async def test_the_bare_address_gains_its_slash(guide):
+    response = await request(guide, "GET", "/docs", cookie="sam")
+    assert (response.status_code, response.headers["location"]) == (302, "/docs/")
+    assert (await request(guide, "GET", "/reports", cookie="sam")).status_code == 200
+
+
+def test_an_empty_role_list_is_refused(guide):
+    with pytest.raises(RouterError):
+        guide.protect_spa("docs", roles=[])

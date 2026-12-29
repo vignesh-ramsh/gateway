@@ -409,7 +409,10 @@ class GatewayProvider:
         self._spa_file_cache: dict[str, tuple[int, bytes, str]] = {}
         #: SPA prefixes an unauthenticated GET may not load (protect_spa) — redirected to
         #: self._login_redirect (or "/" if nothing registered one) instead of served.
-        self._spa_guards: set[str] = set()
+        #: the value is None when any signed-in caller may load it, or the roles that may.
+        self._spa_guards: dict[str, frozenset[str] | None] = {}
+        #: SPA prefixes whose bare address ("/docs") is redirected to "/docs/" (mount_spa(trailing_slash=True)).
+        self._spa_slash: set[str] = set()
         #: Where an unauthenticated visitor goes, site-wide: the one login page this site has,
         #: set once at boot by whichever plugin owns it (authn, normally — set_login_redirect).
         #: None means no such page is installed.
@@ -875,7 +878,7 @@ class GatewayProvider:
             if task is not None:
                 task.cancel()
 
-    def mount_spa(self, dist_dir: str | Path, prefix: str) -> None:
+    def mount_spa(self, dist_dir: str | Path, prefix: str, *, trailing_slash: bool = False) -> None:
         """Serve a pre-built SPA (e.g. a plugin's own `ui/dist/`) under
         `/<prefix>/*`, falling back to `<dist_dir>/index.html` for any
         sub-path that doesn't match a real file — standard SPA-hosting
@@ -885,6 +888,9 @@ class GatewayProvider:
         deliberately NOT derived from the calling plugin's own name (a
         plugin's package name and its desired UI route are different
         things; `payroll` the plugin might want `payroll_desk` the route).
+
+        `trailing_slash` sends `/<prefix>` on to `/<prefix>/`. A site whose pages link to each other with
+        relative addresses (`page.html`) needs it, or the browser resolves them one level too high.
 
         Fails at call time (registration), not at first request, matching
         this project's "boot-time, not request-time" error posture (§3.3):
@@ -905,14 +911,20 @@ class GatewayProvider:
         if not resolved_dir.is_dir():
             raise RouterError(f"SPA dist_dir does not exist or is not a directory: {resolved_dir}")
         self._spa_mounts[prefix] = resolved_dir
+        if trailing_slash:
+            self._spa_slash.add(prefix)
 
     def spa_mounts(self) -> dict[str, Path]:
         return dict(self._spa_mounts)
 
-    def protect_spa(self, prefix: str) -> None:
+    def protect_spa(self, prefix: str, *, roles: list[str] | None = None) -> None:
         """Require an authenticated caller for `prefix`'s SPA mount (mount_spa first): a GET with
         no resolved identity is redirected (302) to the site's login page (set_login_redirect) —
         or to "/" if no plugin has registered one — instead of being served the SPA shell.
+
+        `roles` narrows it further: a signed-in caller holding none of them gets 403. A caller whose roles
+        include "*" (authn's Superuser) always qualifies, as on a whitelisted function. What is served under
+        a role-limited prefix is marked "private, no-store", so no browser or proxy in front keeps a copy.
 
         Deliberately does not take a redirect target itself: the destination is one, site-wide
         choice (set_login_redirect), not a per-mount one, so every protected area sends an
@@ -920,7 +932,9 @@ class GatewayProvider:
         prefix = prefix.strip("/")
         if prefix not in self._spa_mounts:
             raise RouterError(f"cannot protect SPA prefix '{prefix}': it is not mounted (mount_spa first)")
-        self._spa_guards.add(prefix)
+        if roles is not None and not roles:
+            raise RouterError(f"cannot protect SPA prefix '{prefix}': roles is empty, so nobody could load it")
+        self._spa_guards[prefix] = None if roles is None else frozenset(roles)
 
     def set_login_redirect(self, path: str) -> None:
         """Set the site's one login page — where an unauthenticated visitor is sent, at a
@@ -1230,21 +1244,31 @@ class GatewayProvider:
 
         if method == "GET" and self._spa_mounts:
             first_segment = next((s for s in path.strip("/").split("/") if s), None)
-            if (
-                first_segment is not None
-                and first_segment in self._spa_guards
-                and scope.get("state", {}).get("arc_identity") is None
-            ):
+            needed = None
+            if first_segment is not None and first_segment in self._spa_guards:
+                identity = scope.get("state", {}).get("arc_identity")
+                if identity is None:
+                    await send_bytes(
+                        send,
+                        302,
+                        b"",
+                        extra_headers={"Location": self._login_redirect or "/", "Cache-Control": "no-store"},
+                    )
+                    return
+                needed = self._spa_guards[first_segment]
+                if needed is not None and not ({"*", *needed} & set(getattr(identity, "roles", None) or ())):
+                    await send_error(send, scope, 403, error_body(403), extra_headers={"Cache-Control": "no-store"})
+                    return
+            if first_segment in self._spa_slash and path == f"/{first_segment}":
                 await send_bytes(
-                    send,
-                    302,
-                    b"",
-                    extra_headers={"Location": self._login_redirect or "/", "Cache-Control": "no-store"},
+                    send, 302, b"", extra_headers={"Location": f"/{first_segment}/", "Cache-Control": "no-store"}
                 )
                 return
             spa_hit = await self._try_serve_spa(path)
             if spa_hit is not None:
                 body, content_type, cache_control = spa_hit
+                if needed is not None:
+                    cache_control = "private, no-store"
                 await send_bytes(
                     send,
                     200,
