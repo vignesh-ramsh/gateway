@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway.multipart import parse_multipart_form
 from gateway.multipart_stream import UploadNoRoom, read_multipart_stream
 from gateway.request import HTTPError
 
@@ -56,3 +57,19 @@ def test_a_refused_upload_leaves_no_file(tmp_path, body, limits, status):
 
 def test_a_full_disk_is_a_503():
     assert (UploadNoRoom.http_status, str(UploadNoRoom())) == (503, "no room left on the disk to receive an upload")
+
+
+def _two_files(first, second):
+    part = 'Content-Disposition: form-data; name="{}"; filename="{}"\r\n\r\n{}\r\n'
+    return "".join(f"--XbX\r\n{part.format(name, f'{n}.txt', n)}" for n, name in enumerate((first, second))).encode() + b"--XbX--\r\n"
+
+
+def test_two_files_under_one_name_are_refused_not_lost(tmp_path):
+    for read in (lambda body: _read(tmp_path, body, max_files=5), lambda body: parse_multipart_form(body, "multipart/form-data; boundary=XbX")):
+        assert set(read(_two_files("a", "b")).files) == {"a", "b"}
+        for path in tmp_path.iterdir():
+            path.unlink()
+        with pytest.raises(HTTPError) as refused:
+            read(_two_files("a", "a"))
+        assert (refused.value.status_code, refused.value.detail["field"]) == (400, "a")
+        assert list(tmp_path.iterdir()) == []

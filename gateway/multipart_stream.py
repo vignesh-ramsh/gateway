@@ -48,7 +48,7 @@ from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import MultipartParser, parse_options_header
 
 from .errors import error_body
-from .multipart import _extract_boundary, file_too_large, invalid_upload
+from .multipart import _extract_boundary, file_too_large, invalid_upload, repeated_file
 from .request import ClientDisconnected, HTTPError, Request
 
 #: Disk writes (and the hash) happen in batches of about this many bytes: one thread hop per batch.
@@ -255,6 +255,8 @@ class _Collector:
             raise HTTPError(400, error_body(
                 400, f"Too many files in one upload (limit: {self.max_files}).", "too_many_files", limit=self.max_files
             ))
+        if any(sink.field == name for sink in self.sinks):
+            raise repeated_file(name)
         content_type = self._headers.get(b"content-type", b"application/octet-stream").decode(
             "latin-1"
         )

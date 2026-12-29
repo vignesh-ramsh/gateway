@@ -477,7 +477,7 @@ def cors_middleware(allowed_origins: list[str] | None) -> Middleware:
                 if allow:
                     headers.append((b"access-control-allow-origin", allow_origin_value))
                     headers.append(
-                        (b"access-control-allow-methods", b"GET, POST, PUT, PATCH, DELETE, OPTIONS")
+                        (b"access-control-allow-methods", b"GET, QUERY, POST, PUT, PATCH, DELETE, OPTIONS")
                     )
                     req_headers = get_header(scope, b"access-control-request-headers")
                     if req_headers:
@@ -511,7 +511,10 @@ def cors_middleware(allowed_origins: list[str] | None) -> Middleware:
 #: half of ONE pre-session login attempt (the first half, /login, hands back the challenge this
 #: completes) — a caller on it has no session from THIS attempt yet, whatever stale arc_session
 #: cookie an earlier, possibly-expired login already left sitting in the browser.
-PRE_SESSION_PATHS = frozenset({"/login", "/login/verify-mfa", "/forgot-password", "/reset-password"})
+#: /login/terminate-session too: it is asked for with a password, by someone who has too many sessions to get another.
+PRE_SESSION_PATHS = frozenset(
+    {"/login", "/login/verify-mfa", "/login/terminate-session", "/forgot-password", "/reset-password"}
+)
 
 
 #: The header an access key travels in (authn reads the same name). A request that has it is an access key request and

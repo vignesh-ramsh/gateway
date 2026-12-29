@@ -42,7 +42,7 @@ async def _call(path, *, cookie, header=None, method="POST"):
 STALE = "arc_session=from-another-instance; csrf_token=whatever"
 
 
-@pytest.mark.parametrize("path", ["/login", "/forgot-password", "/reset-password"])
+@pytest.mark.parametrize("path", ["/login", "/login/verify-mfa", "/login/terminate-session", "/forgot-password", "/reset-password"])
 async def test_a_stale_session_cookie_does_not_stop_the_sign_in_routes(path):
     assert await _call(path, cookie=STALE) == (200, True)
 

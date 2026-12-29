@@ -1563,13 +1563,13 @@ class GatewayProvider:
         origin = get_header(scope, b"origin")
         if origin is not None:
             origin_str = origin.decode("latin-1")
-            if self._cors_origins:
-                allowed = "*" in self._cors_origins or origin_str in self._cors_origins
-            else:
-                host = get_header(scope, b"host")
-                allowed = host is not None and urlsplit(origin_str).netloc == host.decode(
-                    "latin-1"
-                )
+            host = get_header(scope, b"host")
+            # the site's own pages always may, listed or not: the setting is about OTHER sites
+            allowed = (
+                "*" in self._cors_origins
+                or origin_str in self._cors_origins
+                or (host is not None and urlsplit(origin_str).netloc == host.decode("latin-1"))
+            )
             if not allowed:
                 await reject(POLICY_VIOLATION)
                 return

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .errors import error_body
+from .errors import error_body, quoted
 from .request import HTTPError
 
 
@@ -28,6 +28,12 @@ def invalid_upload() -> HTTPError:
 def file_too_large(limit: int) -> HTTPError:
     message = f"The file is too large (limit: {limit} bytes)."
     return HTTPError(413, error_body(413, message, "file_too_large", limit_bytes=limit))
+
+
+def repeated_file(name: str) -> HTTPError:
+    """Files are handed over by field name, so of two under one name only one would arrive, and nobody would know."""
+    message = f"Two files were sent under the name {quoted(name)}. Give each file a name of its own."
+    return HTTPError(400, error_body(400, message, "invalid_upload", field=name))
 
 
 @dataclass
@@ -79,6 +85,8 @@ def parse_multipart_form(body: bytes, content_type: str) -> MultipartForm:
 
         filename = _param(disposition, "filename")
         if filename is not None:
+            if name in form.files:
+                raise repeated_file(name)
             form.files[name] = UploadedFile(
                 filename=filename,
                 content_type=headers.get("content-type", "application/octet-stream"),

@@ -35,7 +35,7 @@ async def sign_in(name):
 
 async def listening():
     """How many listeners Redis has on the channel."""
-    return (await arc.redix._client_or_raise().pubsub_numsub(CHANNEL))[0][1]
+    return (await arc.redix._client_or_raise().pubsub_numsub(arc.redix.key_prefix + CHANNEL))[0][1]
 
 
 async def nobody_listens():

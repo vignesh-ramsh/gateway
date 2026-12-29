@@ -57,6 +57,7 @@ async def test_only_the_roles_of_the_route_may_connect(roles, cookie, allowed):
     ("trusted", "origin", "allowed"),
     [
         ([], "http://testserver", True), ([], "https://evil.example", False), ([], "null", False), ([], None, True),
+        (["https://app.example"], "http://testserver", True), (["*"], "https://evil.example", True),
         (["https://app.example"], "https://app.example", True), (["https://app.example"], "https://evil.example", False),
         (["https://app.example"], "https://app.example.evil.example", False), (["*"], "https://evil.example", True),
     ],

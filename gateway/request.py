@@ -17,6 +17,7 @@ no longer needs msgspec as its own dependency at all.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,7 +25,7 @@ from urllib.parse import parse_qs
 
 import arc
 
-from .errors import error_body, finish_error
+from .errors import describe_validation, error_body, finish_error
 
 
 class HTTPError(Exception):
@@ -211,38 +212,82 @@ class FileResponse:
     the client takes it (+1 MB in the same test). A server without the extension gets the file in chunks instead.
 
     `headers` are added to Content-Type and Content-Length (the file's size). The path must already be one the
-    caller is allowed to serve: nothing is checked here."""
+    caller is allowed to serve: nothing is checked here.
+
+    A client may ask for a part of it (`Range`, for seeking in a video or going on with a download): it gets 206 and
+    that part. `ranges=False` always sends the whole file: for a link that works once, as a browser that is told parts
+    can be asked for stops the first request and asks again."""
 
     path: Any
     status_code: int = 200
     headers: dict[str, str] = field(default_factory=dict)
     media_type: str = "application/octet-stream"
+    ranges: bool = True
 
 
 _FILE_CHUNK_BYTES = 256 * 1024
+_ONE_RANGE = re.compile(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*", re.ASCII | re.IGNORECASE)
+
+
+def _asked_range(scope: dict, size: int, etag: str) -> tuple[int, int] | None:
+    """The first and the last byte the client asks for; None: the whole file. (size, size) when the file has no such
+    part. As HTTP has it, whatever is not understood here (several parts at once, another unit) is ignored, and so is
+    a range of a version of the file that is not this one (`If-Range`)."""
+    header, version = get_header(scope, b"range"), get_header(scope, b"if-range")
+    if header is None or scope.get("method") != "GET" or (version is not None and version.decode("latin-1").strip() != etag):
+        return None
+    match = _ONE_RANGE.fullmatch(header.decode("latin-1"))
+    if match is None or max(map(len, match.groups())) > 18:
+        return None
+    first, last = match.groups()
+    if not first:
+        if not last:
+            return None
+        return (max(size - int(last), 0), size - 1) if int(last) and size else (size, size)  # the last so many bytes
+    if last and int(last) < int(first):
+        return None
+    return (int(first), min(int(last), size - 1) if last else size - 1) if int(first) < size else (size, size)
 
 
 async def send_file(send, response: FileResponse, scope: dict) -> None:
     """Sends `response.path`: `http.response.start`, then either `http.response.pathsend` (the server streams the
-    file itself) or, on a server without it, the file in chunks. Raises FileNotFoundError BEFORE anything is sent,
-    so the caller can still answer 404."""
+    file itself) or, on a server without it, the file in chunks. A part of the file goes in chunks too: pathsend is
+    for whole files. Raises FileNotFoundError BEFORE anything is sent, so the caller can still answer 404."""
     import os
 
     path = os.fspath(response.path)
-    size = (await asyncio.to_thread(os.stat, path)).st_size
-    headers = [(b"content-type", response.media_type.encode("latin-1")), (b"content-length", str(size).encode())]
+    stat = await asyncio.to_thread(os.stat, path)
+    size, status, part = stat.st_size, response.status_code, None
+    headers = [(b"content-type", response.media_type.encode("latin-1"))]
+    if response.ranges and status == 200:
+        etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
+        headers += [(b"accept-ranges", b"bytes"), (b"etag", etag.encode())]
+        part = _asked_range(scope, size, etag)
+        if part == (size, size):
+            headers += [(b"content-range", f"bytes */{size}".encode()), (b"content-length", b"0")]
+            await send({"type": "http.response.start", "status": 416, "headers": headers})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        if part is not None:
+            status = 206
+            headers.append((b"content-range", f"bytes {part[0]}-{part[1]}/{size}".encode()))
+    start, left = (0, size) if part is None else (part[0], part[1] - part[0] + 1)
+    headers.append((b"content-length", str(left).encode()))
     for k, v in (response.headers or {}).items():
         headers.append((k.encode("latin-1"), v.encode("latin-1")))
-    await send({"type": "http.response.start", "status": response.status_code, "headers": headers})
-    if "http.response.pathsend" in (scope.get("extensions") or {}):
+    if part is None and "http.response.pathsend" in (scope.get("extensions") or {}):
+        await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.pathsend", "path": path})
         return
     handle = await asyncio.to_thread(open, path, "rb")
     try:
-        while True:
-            chunk = await asyncio.to_thread(handle.read, _FILE_CHUNK_BYTES)
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await asyncio.to_thread(handle.seek, start)
+        while left:
+            chunk = await asyncio.to_thread(handle.read, min(_FILE_CHUNK_BYTES, left))
             if not chunk:
                 break
+            left -= len(chunk)
             await send({"type": "http.response.body", "body": chunk, "more_body": True})
     finally:
         await asyncio.to_thread(handle.close)
@@ -314,7 +359,8 @@ class Request:
     def json(self, schema: Any | None = None) -> Any:
         """The body decoded as JSON (and validated against `schema` when given). Raises HTTPError 413
         for a body over `json_limit`, without decoding it: decoding runs on the event loop and holds
-        the GIL, so its cost is every other request's wait. Raises arc.codec.CodecError for bad JSON.
+        the GIL, so its cost is every other request's wait. Raises HTTPError 400 for a body that is empty, is no
+        JSON (`invalid_json`) or does not fit `schema` (`invalid_arguments`).
 
         Raises HTTPError 415 when there is a body and the request does not say it is JSON (`Content-Type:
         application/json`). A browser can send a cross-site form (`<form enctype="text/plain">`) whose body is valid
@@ -325,9 +371,16 @@ class Request:
             raise HTTPError(415, error_body(415))
         if self.json_limit is not None and len(self.body) > self.json_limit:
             raise _too_large(self.json_limit)
-        if schema is not None:
+        try:
+            body = arc.codec.decode(self.body)
+        except arc.codec.CodecError as exc:
+            raise HTTPError(400, error_body(400, "The request body is not valid JSON.", "invalid_json")) from exc
+        if schema is None:
+            return body
+        try:
             return arc.codec.decode(self.body, type=schema)
-        return arc.codec.decode(self.body)
+        except arc.codec.CodecError as exc:
+            raise HTTPError(400, error_body(400, describe_validation(str(exc)), "invalid_arguments")) from exc
 
     def form(self) -> Any:
         """Parses `self.body` as multipart/form-data using this request's own
