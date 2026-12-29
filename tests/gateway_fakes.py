@@ -66,8 +66,8 @@ async def request(app, method, path, *, cookie=None, **options):
 class Socket:
     """The browser's end of one WebSocket. `reads=False` is a client that has stopped reading."""
 
-    def __init__(self, app, path, *, cookie=None, origin=None, reads=True):
-        headers = [(b"host", b"testserver")]
+    def __init__(self, app, path, *, cookie=None, origin=None, reads=True, headers=None):
+        headers = [(b"host", b"testserver"), *((k.lower().encode(), v.encode()) for k, v in (headers or {}).items())]
         if cookie:
             headers.append((b"cookie", f"arc_session={cookie}".encode()))
         if origin:

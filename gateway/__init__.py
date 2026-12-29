@@ -58,6 +58,7 @@ from .middleware import (
     RequestMetrics,
     access_log_middleware,
     apply_access_log_mode,
+    check_access_log_mode,
     check_rate_limit,
     ip_flood_middleware,
     in_networks,
@@ -329,16 +330,24 @@ def entry_point_target(value: object) -> str | None:
     shape both `gateway_entry_point` and GatewayProvider.set_login_redirect need. Empty means no target.
     Anything else (no leading slash, `//other.site` which a browser reads as another host, a backslash, a control
     character, or a scheme such as `javascript:`) is refused rather than guessed at, so it is never put into a
-    redirect."""
+    redirect. So is `/` itself: it is the address the visitor is sent away from, and would lead back to itself."""
     text = str(value or "").strip()
     if not text or "\\" in text or any(ord(ch) < 32 for ch in text):
         return None
     if text.startswith("/") and not text.startswith("//"):
-        return text
+        return text if re.split("[?#]", text, maxsplit=1)[0] != "/" else None
     lowered = text.lower()
     if (lowered.startswith("https://") or lowered.startswith("http://")) and " " not in text:
         return text
     return None
+
+
+def _check_entry_point(text: str) -> None:
+    if text.strip() and entry_point_target(text) is None:
+        raise ValueError(
+            f"{text!r} is not a page to send a visitor to: give a path on this site other than / itself "
+            f"(such as /admin/) or a full http(s):// address, or leave it empty"
+        )
 
 
 #: A content-hash segment right before the extension — "-DbqLRHOG" in "index-DbqLRHOG.js",
@@ -408,7 +417,7 @@ class GatewayProvider:
         self._extra_middlewares: list[Callable[[ASGIApp], ASGIApp]] = []
         self._built_app: ASGIApp | None = None
         self._cors_origins = cors_origins or []
-        self._trusted_proxies = trusted_proxies or []
+        self._trusted_proxies = parse_networks(TRUSTED_PROXIES_KEY, ",".join(trusted_proxies or ()))
         self._forwarded_header = forwarded_header
         self._max_body_bytes = max_body_bytes
         self._max_json_body_bytes = max_json_body_bytes or None
@@ -523,9 +532,10 @@ class GatewayProvider:
     ) -> None:
         """Set once during boot (another plugin's own register(), or before
         the app is ever served) — not intended for hot runtime
-        reconfiguration mid-traffic."""
+        reconfiguration mid-traffic. `trusted_proxies` takes addresses and
+        ranges, as the setting does; ValueError names one that is neither."""
         if trusted_proxies is not None:
-            self._trusted_proxies = trusted_proxies
+            self._trusted_proxies = parse_networks(TRUSTED_PROXIES_KEY, ",".join(trusted_proxies))
         if forwarded_header is not None:
             self._forwarded_header = forwarded_header
         self._builtin_middlewares[self._client_ip_mw_index] = self._build_client_ip_middleware()
@@ -1305,7 +1315,13 @@ class GatewayProvider:
                     route.authorize(build_request(b""))
                 # Counted against what this worker may hold at once; waits briefly for room, then 503.
                 reservation[0] = await self._body_budget.reserve(hint)
-                body = await read_body(receive, max_bytes=ceiling)
+                body = await read_body(
+                    receive, max_bytes=ceiling, idle_timeout=self._kernel.settings.get(BODY_IDLE_TIMEOUT_KEY)
+                )
+        except ClientDisconnected:
+            # Before the handler ran, so nothing was done with the part that did arrive.
+            _logger.info("client disconnected while sending %s %s", method, path)
+            return
         except HTTPError as exc:
             await self._send_refusal(send, scope, exc, method, path)
             return
@@ -1505,7 +1521,7 @@ class GatewayProvider:
             return
 
         path = scope["path"]
-        match = self._router.match(WEBSOCKET_METHOD, path)
+        match = self._router.match_websocket(path)
         route = match.route
 
         async def reject(code: int) -> None:
@@ -1566,7 +1582,7 @@ class GatewayProvider:
         # signed-in-only socket.
         client_ip = resolve_client_ip(
             scope,
-            trusted_proxies=set(self._trusted_proxies),
+            trusted_proxies=self._trusted_proxies,
             forwarded_header=self._forwarded_header.encode("latin-1").lower(),
         )
         scope = {**scope, "state": {**scope.get("state", {}), "arc_client_ip": client_ip}}
@@ -1935,6 +1951,7 @@ def register(kernel: Any) -> None:
         "unauthenticated visitor is never sent here — see gateway.set_login_redirect (authn's job, once "
         "installed) for that. A page that a plugin serves at `/` itself is never replaced. Takes effect right "
         "away.",
+        check=_check_entry_point,
     )
     kernel.settings.declare(
         OPENAPI_PUBLIC_KEY,
@@ -1948,9 +1965,10 @@ def register(kernel: Any) -> None:
         TRUSTED_PROXIES_KEY,
         type=str,
         doc="The addresses of reverse proxies (such as nginx) in front of ARC that you trust, as a comma-separated "
-        "list. Only a request that comes from one of them may say who the real visitor is. When ARC runs "
+        "list of addresses or ranges such as `127.0.0.1,10.0.0.0/24`. Only a request that comes from one of them may say who the real visitor is. When ARC runs "
         "behind nginx on the same server, set it to `127.0.0.1`.",
         applies="restart",
+        check=lambda text: parse_networks(TRUSTED_PROXIES_KEY, text),
     )
     kernel.settings.declare(
         FORWARDED_HEADER_KEY,
@@ -1967,6 +1985,7 @@ def register(kernel: Any) -> None:
         doc="The biggest request body an ordinary route accepts, in bytes (default 10 MB). Bigger ones are refused "
         "with a 413 answer. Upload routes have their own, larger limit.",
         applies="restart",
+        check=arc.settings.at_least(1),
     )
     kernel.settings.declare(
         MAX_JSON_BODY_BYTES_KEY,
@@ -1994,9 +2013,10 @@ def register(kernel: Any) -> None:
         BODY_IDLE_TIMEOUT_KEY,
         type=int,
         default=DEFAULT_BODY_IDLE_TIMEOUT_SECONDS,
-        doc="How many seconds a client may go without sending any data of a streamed upload (such as a file upload) "
-        "before the upload is given up with a 408 answer (default 30; 0 means never). It stops a stalled or "
-        "deliberately slow client from holding a connection open. Takes effect for the next upload.",
+        doc="How many seconds a client may go without sending any data of a request body it has begun (a form, a file "
+        "upload) before the request is given up with a 408 answer (default 30; 0 means never). It stops a stalled "
+        "or deliberately slow client from holding a connection open. Takes effect for the next request.",
+        check=arc.settings.at_least(0, "0 means never"),
     )
     kernel.settings.declare(
         HANDLER_TIMEOUT_KEY,
@@ -2007,6 +2027,7 @@ def register(kernel: Any) -> None:
         "handler that hangs cannot use up the connection pool and stop every other request. A handler is "
         "also cancelled when its client disconnects. File uploads are not limited by this (see "
         "`gateway_body_idle_timeout_seconds`). Takes effect for the next request.",
+        check=arc.settings.at_least(0, "0 means never"),
     )
     kernel.settings.declare(
         ACCESS_LOG_KEY,
@@ -2016,6 +2037,7 @@ def register(kernel: Any) -> None:
         "terminal or system journal when run with `arc run`; at thousands of requests a second this slows the "
         "server down), or `off`. The counts shown at /metrics are kept in every mode. Restart to apply.",
         applies="restart",
+        check=check_access_log_mode,
     )
     kernel.settings.declare(
         RATE_LIMIT_ENABLED_KEY,
@@ -2037,6 +2059,7 @@ def register(kernel: Any) -> None:
         doc="How many requests one visitor may make in one window (see `gateway_rate_limit_window_seconds`) before "
         "getting a 429 'too many requests' answer.",
         applies="restart",
+        check=arc.settings.at_least(1, "turn the limit off with gateway_rate_limit_enabled"),
     )
     kernel.settings.declare(
         RATE_LIMIT_WINDOW_SECONDS_KEY,
@@ -2044,6 +2067,7 @@ def register(kernel: Any) -> None:
         default=DEFAULT_RATE_LIMIT_WINDOW_SECONDS,
         doc="The length, in seconds, of the window used by the request limit.",
         applies="restart",
+        check=arc.settings.at_least(1),
     )
     kernel.settings.declare(
         RATE_LIMIT_FLOOD_REQUESTS_KEY,
@@ -2056,6 +2080,7 @@ def register(kernel: Any) -> None:
         "`gateway_rate_limit_exempt` are not counted; list an office that sends a lot of traffic through one "
         "public address there, or raise this number.",
         applies="restart",
+        check=arc.settings.at_least(0, "0 means ten times gateway_rate_limit_requests"),
     )
     kernel.settings.declare(
         RATE_LIMIT_EXEMPT_KEY,
@@ -2109,9 +2134,12 @@ def register(kernel: Any) -> None:
     raw_origins = kernel.settings.get(CORS_ORIGINS_KEY)
     cors_origins = [o.strip() for o in raw_origins.split(",") if o.strip()] if raw_origins else None
     raw_proxies = kernel.settings.get(TRUSTED_PROXIES_KEY)
-    trusted_proxies = (
-        [p.strip() for p in raw_proxies.split(",") if p.strip()] if raw_proxies else None
-    )
+    trusted_proxies = []
+    for proxy in (raw_proxies or "").split(","):
+        try:
+            trusted_proxies += [str(network) for network in parse_networks(TRUSTED_PROXIES_KEY, proxy)]
+        except ValueError as exc:  # saved before it was checked: it matched nobody then, and trusts nobody now
+            kernel.advise(f"gateway: {exc} - it is ignored.")
 
     try:
         exempt_networks = parse_networks(RATE_LIMIT_EXEMPT_KEY, kernel.settings.get(RATE_LIMIT_EXEMPT_KEY))

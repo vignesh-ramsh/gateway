@@ -67,6 +67,11 @@ DEFAULT_ACCESS_LOG_MODE = "file"
 IDENTITY_UNAVAILABLE_STATE = "arc_identity_unavailable"
 
 
+def check_access_log_mode(mode: str) -> None:
+    if mode not in ACCESS_LOG_MODES:
+        raise ValueError(f"gateway_access_log must be one of {', '.join(ACCESS_LOG_MODES)}, got {mode!r}")
+
+
 def apply_access_log_mode(mode: str) -> None:
     """Route access lines for `mode` and reject an unknown value loudly.
 
@@ -76,16 +81,15 @@ def apply_access_log_mode(mode: str) -> None:
     workers block in write() with their event loops frozen, which showed up as a
     p99 of ~70 ms against a ~2 ms median and capped throughput. "console" restores
     the old behaviour for anyone who wants to watch requests scroll by."""
-    if mode not in ACCESS_LOG_MODES:
-        raise ValueError(
-            f"gateway_access_log must be one of {', '.join(ACCESS_LOG_MODES)}, got {mode!r}"
-        )
+    check_access_log_mode(mode)
     from arc import log as arc_log
 
     if mode == "console":
         arc_log.console_too(ACCESS_LOGGER_NAME)
     else:
         arc_log.file_only(ACCESS_LOGGER_NAME)
+
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 ASGIApp = Callable[[dict, Callable, Callable], Awaitable[None]]
 Middleware = Callable[[ASGIApp], ASGIApp]
@@ -635,7 +639,7 @@ def csrf_middleware(
 
 
 def resolve_client_ip(
-    scope: dict, *, trusted_proxies: set[str], forwarded_header: bytes
+    scope: dict, *, trusted_proxies: Sequence[Network], forwarded_header: bytes
 ) -> str | None:
     """The anti-spoofing algorithm itself, factored out of
     client_ip_middleware below so gateway's WS handshake path
@@ -648,6 +652,10 @@ def resolve_client_ip(
     inward. Each hop must be in trusted_proxies to keep walking past it;
     the first untrusted hop found is the real client IP. Never trusts the
     leftmost entry directly — a client can put anything it wants there.
+
+    A header sent on several lines is one list, in the order of the lines.
+    Reading only the first would let a client send a line of its own and
+    hide the one the proxy added after it.
 
     The header is only ever consulted when the RAW, DIRECTLY-connected
     peer is itself a trusted proxy. A reverse proxy configured with
@@ -665,21 +673,20 @@ def resolve_client_ip(
     fallback_ip = peer[0] if peer else None
     ip = fallback_ip
 
-    if trusted_proxies and fallback_ip in trusted_proxies:
-        header = get_header(scope, forwarded_header)
-        if header is not None:
-            hops = [h.strip() for h in header.decode("latin-1").split(",") if h.strip()]
-            ip = hops[0] if hops else fallback_ip  # all-trusted fallback: leftmost
-            for hop in reversed(hops):
-                if hop not in trusted_proxies:
-                    ip = hop
-                    break
+    if in_networks(fallback_ip, trusted_proxies):
+        header = b",".join(value for name, value in scope.get("headers", ()) if name.lower() == forwarded_header)
+        hops = [h.strip() for h in header.decode("latin-1").split(",") if h.strip()]
+        ip = hops[0] if hops else fallback_ip  # all-trusted fallback: leftmost
+        for hop in reversed(hops):
+            if not in_networks(hop, trusted_proxies):
+                ip = hop
+                break
 
     return ip
 
 
 def client_ip_middleware(
-    *, trusted_proxies: list[str] | None, forwarded_header: bytes
+    *, trusted_proxies: Sequence[Network], forwarded_header: bytes
 ) -> Middleware:
     """Always active, unlike CORS/CSRF/identity — there's no meaningful
     "off" state, only "no proxies configured" (the default), which just
@@ -687,14 +694,12 @@ def client_ip_middleware(
     identity_middleware in the chain: authn's resolve_identity(scope) reads
     scope["state"]["arc_client_ip"] to enforce a user's allowed_ips, so it
     has to already be populated by the time identity resolution runs."""
-    proxies = set(trusted_proxies or [])
-
     def middleware(app: ASGIApp) -> ASGIApp:
         async def wrapped(scope, receive, send):
             if scope["type"] != "http":
                 return await app(scope, receive, send)
 
-            ip = resolve_client_ip(scope, trusted_proxies=proxies, forwarded_header=forwarded_header)
+            ip = resolve_client_ip(scope, trusted_proxies=trusted_proxies, forwarded_header=forwarded_header)
             scope = {**scope, "state": {**scope.get("state", {}), "arc_client_ip": ip}}
             await app(scope, receive, send)
 
@@ -955,9 +960,6 @@ async def check_rate_limit(
         except Exception as exc:
             RATE_LIMIT_FALLBACKS.record(exc)
     return await fallback.allow(key, limit, window_seconds)
-
-
-Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 def parse_networks(setting: str, text: str | None) -> list[Network]:

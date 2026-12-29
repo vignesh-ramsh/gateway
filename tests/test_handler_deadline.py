@@ -26,6 +26,18 @@ async def test_a_fast_handler_returns_its_result():
     assert await run_handler(handler, receive, timeout=1, watch_disconnect=True) == "ok"
 
 
+@pytest.mark.parametrize("timeout", [None, 0, -5])
+@pytest.mark.parametrize("watch", [True, False])
+async def test_no_limit_lets_a_handler_finish(timeout, watch):
+    receive, _ = _never_disconnects()
+
+    async def handler():
+        await asyncio.sleep(0.02)
+        return "ok"
+
+    assert await run_handler(handler, receive, timeout=timeout, watch_disconnect=watch) == "ok"
+
+
 async def test_a_handler_exception_propagates_unchanged():
     receive, _ = _never_disconnects()
 

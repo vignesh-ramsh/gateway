@@ -61,14 +61,16 @@ async def run_handler(
     timeout: float | None,
     watch_disconnect: bool,
 ) -> Any:
-    if not timeout and not watch_disconnect:
+    if timeout is not None and timeout <= 0:
+        timeout = None  # 0 is "no limit"; a number below it would end every request before it began
+    if timeout is None and not watch_disconnect:
         return await handler_call()
 
     work = asyncio.ensure_future(handler_call())
     watcher = asyncio.ensure_future(_watch_disconnect(receive)) if watch_disconnect else None
     waiting: set[asyncio.Future] = {work} | ({watcher} if watcher else set())
     try:
-        done, _ = await asyncio.wait(waiting, timeout=timeout or None, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
     except asyncio.CancelledError:
         # This request itself was cancelled (server shutdown): take the handler down with it.
         await _cancel(work)

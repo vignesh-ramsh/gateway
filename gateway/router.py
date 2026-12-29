@@ -28,13 +28,9 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 
-#: Synthetic "method" a WebSocket route is filed under in the SAME radix
-#: tree as ordinary HTTP routes — a WS path has no HTTP verb at all, but
-#: reusing one tree means the static-beats-param priority, path-param
-#: parsing, and 404-vs-405 distinction below are shared for free instead
-#: of duplicated in a second router. Uppercase, unreachable as a real HTTP
-#: method (ASGI/HTTP method tokens never contain a space or lowercase-only
-#: convention issue here — it just needs to never collide with a real verb).
+#: What a WebSocket route's `RouteEntry.method` says, for lists of routes (`arc gateway routes`, the OpenAPI page).
+#: Only a label: a client may send any word as its HTTP method, this one too, so a WebSocket route is never kept
+#: among the HTTP methods. It has its own place in the tree (_Node.websocket) and its own lookup (match_websocket).
 WEBSOCKET_METHOD = "WEBSOCKET"
 
 
@@ -149,13 +145,14 @@ class RouterError(RuntimeError):
 
 
 class _Node:
-    __slots__ = ("static", "param_name", "param_child", "routes")
+    __slots__ = ("static", "param_name", "param_child", "routes", "websocket")
 
     def __init__(self) -> None:
         self.static: dict[str, "_Node"] = {}
         self.param_name: str | None = None
         self.param_child: "_Node | None" = None
-        self.routes: dict[str, RouteEntry] = {}
+        self.routes: dict[str, RouteEntry] = {}  # by HTTP method
+        self.websocket: RouteEntry | None = None
 
 
 def _split_path(path: str) -> list[str]:
@@ -215,6 +212,8 @@ class Router:
         handler_timeout: float | None = None,
     ) -> None:
         method = method.upper()
+        if method == WEBSOCKET_METHOD:
+            raise RouterError(f"'{path}': WEBSOCKET is not an HTTP method; use add_ws_route for a WebSocket")
         node = self._ensure_node(path)
         if method in node.routes:
             raise RouterError(f"route already registered: {method} {path}")
@@ -246,9 +245,9 @@ class Router:
         summary: str | None = None,
     ) -> None:
         node = self._ensure_node(path)
-        if WEBSOCKET_METHOD in node.routes:
+        if node.websocket is not None:
             raise RouterError(f"WebSocket route already registered: {path}")
-        node.routes[WEBSOCKET_METHOD] = RouteEntry(
+        node.websocket = RouteEntry(
             method=WEBSOCKET_METHOD,
             path=path,
             handler=handler,
@@ -257,8 +256,8 @@ class Router:
         )
         self.generation += 1
 
-    def match(self, method: str, path: str) -> MatchResult:
-        method = method.upper()
+    def _find(self, path: str) -> tuple[_Node | None, dict[str, str]]:
+        """The node `path` leads to (None: there is none), and its path parameters."""
         node = self._root
         params: dict[str, str] = {}
 
@@ -269,13 +268,26 @@ class Router:
                 params[node.param_name] = seg  # type: ignore[index]
                 node = node.param_child
             else:
-                return MatchResult(None)
+                return None, params
+        return node, params
 
-        if method in node.routes:
-            return MatchResult(node.routes[method], params)
-        if node.routes:
-            return MatchResult(None, params, frozenset(node.routes))
-        return MatchResult(None)
+    def match(self, method: str, path: str) -> MatchResult:
+        """The HTTP route for a request. Never a WebSocket route, whatever `method` says: the gateway checks a
+        WebSocket's roles while it connects, which an HTTP request does not go through."""
+        node, params = self._find(path)
+        if node is None or not node.routes:
+            return MatchResult(None)
+        route = node.routes.get(method.upper())
+        if route is not None:
+            return MatchResult(route, params)
+        return MatchResult(None, params, frozenset(node.routes))
+
+    def match_websocket(self, path: str) -> MatchResult:
+        """The WebSocket route for a connection."""
+        node, params = self._find(path)
+        if node is None or node.websocket is None:
+            return MatchResult(None)
+        return MatchResult(node.websocket, params)
 
     def first_segment_registered(self, segment: str) -> bool:
         """Whether any route's first path segment is exactly this literal
@@ -290,6 +302,8 @@ class Router:
 
         def walk(node: _Node) -> None:
             out.extend(node.routes.values())
+            if node.websocket is not None:
+                out.append(node.websocket)
             for child in node.static.values():
                 walk(child)
             if node.param_child is not None:

@@ -45,6 +45,21 @@ class ClientDisconnected(Exception):
     the gateway ends the request quietly instead of sending an error to a connection that is gone."""
 
 
+def _seconds(idle_timeout: float | None) -> float | None:
+    """A time limit, None for none: that is what 0 means, and a number below it never made sense."""
+    return idle_timeout if idle_timeout and idle_timeout > 0 else None
+
+
+async def _next_message(receive, idle_timeout: float | None) -> dict:
+    """The next piece of a request body. HTTPError 408 when the client sends nothing for `idle_timeout` seconds."""
+    if idle_timeout is None:
+        return await receive()
+    try:
+        return await asyncio.wait_for(receive(), idle_timeout)
+    except TimeoutError:
+        raise HTTPError(408, error_body(408)) from None
+
+
 class BodyStream:
     """The body of a route registered with `stream_body=True`, handed to the handler UNREAD.
 
@@ -66,23 +81,15 @@ class BodyStream:
     def __init__(self, receive, *, max_bytes: int | None, idle_timeout: float | None = None) -> None:
         self._receive = receive
         self.max_bytes = max_bytes
-        self.idle_timeout = idle_timeout or None
+        self.idle_timeout = _seconds(idle_timeout)
         self.received = 0
         self.finished = False
-
-    async def _next_message(self) -> dict:
-        if self.idle_timeout is None:
-            return await self._receive()
-        try:
-            return await asyncio.wait_for(self._receive(), self.idle_timeout)
-        except TimeoutError:
-            raise HTTPError(408, error_body(408)) from None
 
     async def chunks(self) -> AsyncIterator[bytes]:
         """Each piece of the body as it arrives, until the last one. Raises HTTPError (413 over the ceiling,
         408 when idle) or ClientDisconnected."""
         while not self.finished:
-            message = await self._next_message()
+            message = await _next_message(self._receive, self.idle_timeout)
             if message.get("type") != "http.request":
                 self.finished = True
                 raise ClientDisconnected()
@@ -341,8 +348,12 @@ class Request:
         return values[0] if values else default
 
 
-async def read_body(receive, *, max_bytes: int | None = None) -> bytes:
-    """max_bytes=None means unbounded (today's original behavior) — callers
+async def read_body(receive, *, max_bytes: int | None = None, idle_timeout: float | None = None) -> bytes:
+    """The whole body, or an error: never the part of it that had arrived when the client went away
+    (ClientDisconnected) or stopped sending for `idle_timeout` seconds (HTTPError 408; None or 0: wait for ever).
+    Handing over a part would run the handler with a body the client never meant to send.
+
+    max_bytes=None means unbounded (today's original behavior) — callers
     that care about a size ceiling (gateway._dispatch, wired to the
     gateway_max_body_bytes setting) pass one explicitly. Once exceeded, stops
     ACCUMULATING further chunks (bounding memory) but keeps DRAINING the ASGI
@@ -351,8 +362,16 @@ async def read_body(receive, *, max_bytes: int | None = None) -> bytes:
     chunks = []
     total = 0
     exceeded = False
+    idle_timeout = _seconds(idle_timeout)
     while True:
-        message = await receive()
+        try:
+            message = await _next_message(receive, idle_timeout)
+        except HTTPError:
+            if exceeded:
+                break  # refused already: too large says more than too slow
+            raise
+        if message.get("type") == "http.disconnect":
+            raise ClientDisconnected()
         chunk = message.get("body", b"")
         total += len(chunk)
         if max_bytes is not None and total > max_bytes:
