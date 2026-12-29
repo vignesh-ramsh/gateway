@@ -1809,7 +1809,8 @@ class GatewayProvider:
                 await open_fn()
 
     async def _close_all_capabilities(self) -> None:
-        for _name, cap in self._kernel.capabilities().items():
+        # The last one opened first: the others need the database until they are closed (jobs that are cut off are recorded).
+        for _name, cap in reversed(self._kernel.capabilities().items()):
             close_fn = getattr(cap.instance, "close", None)
             if callable(close_fn):
                 await close_fn()
