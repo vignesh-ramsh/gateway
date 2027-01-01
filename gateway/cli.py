@@ -171,7 +171,7 @@ def routes(
         "--json",
         help="Print what a reverse proxy needs (the shared body limit, and each route's method, "
         "path, own body limit and whether it is a WebSocket) as one line of JSON, nothing else "
-        "on stdout. `arc deploy prod` reads this to write nginx limits per route.",
+        "on stdout. `arc deploy site` reads this to write nginx limits per route.",
     ),
 ) -> None:
     """List every route currently registered on arc.gateway."""

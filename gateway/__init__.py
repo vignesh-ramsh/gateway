@@ -958,7 +958,7 @@ class GatewayProvider:
     def proxy_facts(self) -> dict:
         """What a reverse proxy in front of this gateway needs to know, as plain data: the body
         ceiling that applies to every route without its own, and per route its method, path, own
-        body ceiling (None = the shared one) and whether it is a WebSocket. `arc deploy prod` reads
+        body ceiling (None = the shared one) and whether it is a WebSocket. `arc deploy site` reads
         this (through `arc gateway routes --json`) to write nginx limits and timeouts per route,
         so the proxy cannot drift from what the routes actually declare."""
         return {

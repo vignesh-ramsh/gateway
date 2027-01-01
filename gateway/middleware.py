@@ -662,7 +662,7 @@ def resolve_client_ip(
 
     The header is only ever consulted when the RAW, DIRECTLY-connected
     peer is itself a trusted proxy. A reverse proxy configured with
-    $proxy_add_x_forwarded_for (arc deploy prod's own nginx template)
+    $proxy_add_x_forwarded_for (arc deploy site's own nginx template)
     APPENDS its own truthful observation to whatever X-Forwarded-For it
     received — it never discards a client-supplied one — so the header
     only carries any honest information at all once a trusted hop has
